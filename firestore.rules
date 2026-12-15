@@ -1,0 +1,239 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function getWorkspace(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)).data;
+    }
+
+    function isMember(wsData) {
+      return isSignedIn() &&
+        wsData.memberUids is list &&
+        request.auth.uid in wsData.memberUids &&
+        wsData.memberUids.size() <= 2;
+    }
+
+    function isMemberOfWorkspaceId(workspaceId) {
+      return isMember(getWorkspace(workspaceId));
+    }
+
+    // Single get() check that verifies both workspace membership and section assignment
+    function isAssignedToSection(workspaceId, section) {
+      let ws = getWorkspace(workspaceId);
+      return isSignedIn() &&
+        ws.memberUids is list &&
+        request.auth.uid in ws.memberUids &&
+        ws.memberUids.size() <= 2 &&
+        (
+          (section == 'A' && ws.sectionA != null && ws.sectionA.uid == request.auth.uid) ||
+          (section == 'B' && ws.sectionB != null && ws.sectionB.uid == request.auth.uid)
+        );
+    }
+
+    function isValidSectionMember(member, expectedUid) {
+      return member is map &&
+        member.keys().hasAll(['uid', 'displayName', 'email', 'joinedAt']) &&
+        member.uid == expectedUid &&
+        member.displayName is string && member.displayName.size() <= 120 &&
+        member.email is string && member.email.size() <= 150 &&
+        member.joinedAt is string && member.joinedAt.size() <= 40;
+    }
+
+    function isValidStudent(data) {
+      let marks = data.get('totalMarks', null);
+      let fails = data.get('failedSubjects', null);
+      let gpaVal = data.get('gpa', null);
+      return data.keys().hasOnly([
+          'roll', 'section', 'name', 'totalMarks', 'failedSubjects', 'gpa', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasAll([
+          'roll', 'section', 'name', 'totalMarks', 'failedSubjects', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.roll is int && data.roll >= 1 && data.roll <= 200 &&
+        data.section in ['A', 'B'] &&
+        data.name is string && data.name.size() <= 120 &&
+        (marks == null || (marks is int && marks >= 0 && marks <= 1150)) &&
+        (fails == null || (fails is int && fails >= 0 && fails <= 9)) &&
+        (gpaVal == null || (gpaVal is number && gpaVal >= 0 && gpaVal <= 5.0)) &&
+        data.updatedBy == request.auth.uid &&
+        data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    // ===============================================================
+    // User Workspace Pointer (/users/{uid})
+    // Enables auto-reconnect on a new phone or after clearing browser data
+    // ===============================================================
+    match /users/{uid} {
+      allow read: if isSignedIn() && request.auth.uid == uid;
+      allow create, update: if isSignedIn() &&
+        request.auth.uid == uid &&
+        request.resource.data.keys().hasOnly(['workspaceId', 'updatedAt']) &&
+        (request.resource.data.workspaceId == null ||
+          (request.resource.data.workspaceId is string && request.resource.data.workspaceId.size() <= 64)) &&
+        request.resource.data.updatedAt is string &&
+        request.resource.data.updatedAt.size() <= 40;
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // ===============================================================
+    // Pair Codes Lookup (/pairCodes/{code})
+    // ===============================================================
+    match /pairCodes/{code} {
+      // Signed-in teacher can look up an exact 6-char code via getDoc(), but NEVER list all codes
+      allow get: if isSignedIn();
+      allow list: if false;
+
+      // Creator creates a pair code pointing to their workspace
+      allow create: if isSignedIn() &&
+        code.size() == 6 &&
+        request.resource.data.keys().hasOnly([
+          'code', 'workspaceId', 'creatorUid', 'openSection', 'isFull', 'createdAt'
+        ]) &&
+        request.resource.data.code == code &&
+        request.resource.data.creatorUid == request.auth.uid &&
+        request.resource.data.openSection in ['A', 'B'] &&
+        request.resource.data.isFull == false;
+
+      // Creator can update their pairCode doc; non-creator can ONLY flip isFull from false -> true
+      allow update: if isSignedIn() && (
+        resource.data.creatorUid == request.auth.uid ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isFull']) &&
+          resource.data.isFull == false &&
+          request.resource.data.isFull == true
+        )
+      );
+
+      // Creator or workspace member can delete old pair code when regenerating
+      allow delete: if isSignedIn() && (
+        resource.data.creatorUid == request.auth.uid ||
+        isMemberOfWorkspaceId(resource.data.workspaceId)
+      );
+    }
+
+    // ===============================================================
+    // Workspaces (/workspaces/{workspaceId})
+    // ===============================================================
+    match /workspaces/{workspaceId} {
+      // Outsiders cannot list workspaces.
+      // A signed-in user can get a workspace if they are one of the 2 members,
+      // OR while joining when the workspace still has an open slot (memberUids.size() < 2).
+      allow get: if isSignedIn() && (
+        isMember(resource.data) ||
+        resource.data.memberUids.size() < 2
+      );
+      allow list: if false;
+
+      // Teacher 1 creates the workspace (must include explicit null for the open section slot)
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasOnly([
+          'workspaceId', 'pairCode', 'creatorUid', 'memberUids',
+          'sectionA', 'sectionB', 'settings', 'createdAt', 'updatedAt'
+        ]) &&
+        request.resource.data.keys().hasAll([
+          'workspaceId', 'pairCode', 'creatorUid', 'memberUids',
+          'sectionA', 'sectionB', 'settings', 'createdAt', 'updatedAt'
+        ]) &&
+        request.resource.data.workspaceId == workspaceId &&
+        request.resource.data.creatorUid == request.auth.uid &&
+        request.resource.data.memberUids is list &&
+        request.resource.data.memberUids.size() == 1 &&
+        request.auth.uid in request.resource.data.memberUids &&
+        (
+          (isValidSectionMember(request.resource.data.sectionA, request.auth.uid) && request.resource.data.sectionB == null) ||
+          (isValidSectionMember(request.resource.data.sectionB, request.auth.uid) && request.resource.data.sectionA == null)
+        );
+
+      // Updates allowed in two strict cases:
+      // Case 1: Existing member either (a) updating settings, pairCode, and updatedAt,
+      //         or (b) unpairing self (memberUids becomes old list minus self, own section slot becomes null, everything else unchanged).
+      // Case 2: Second teacher joining into the single open section slot (memberUids keeps existing member + adds self; settings, creatorUid, pairCode, workspaceId unchanged).
+      allow update: if isSignedIn() && (
+        (
+          isMember(resource.data) && (
+            (
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['settings', 'pairCode', 'updatedAt']) &&
+              request.resource.data.pairCode is string &&
+              request.resource.data.pairCode.size() == 6 &&
+              request.resource.data.updatedAt is string &&
+              request.resource.data.updatedAt.size() <= 40
+            ) ||
+            (
+              request.resource.data.memberUids is list &&
+              request.resource.data.memberUids.size() == resource.data.memberUids.size() - 1 &&
+              !(request.auth.uid in request.resource.data.memberUids) &&
+              resource.data.memberUids.hasAll(request.resource.data.memberUids) &&
+              request.resource.data.memberUids.toSet() == resource.data.memberUids.toSet().difference([request.auth.uid].toSet()) &&
+              request.resource.data.updatedAt is string &&
+              request.resource.data.updatedAt.size() <= 40 &&
+              (
+                (
+                  resource.data.sectionA != null &&
+                  resource.data.sectionA.uid == request.auth.uid &&
+                  request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'sectionA', 'updatedAt']) &&
+                  request.resource.data.sectionA == null &&
+                  request.resource.data.sectionB == resource.data.sectionB
+                ) ||
+                (
+                  resource.data.sectionB != null &&
+                  resource.data.sectionB.uid == request.auth.uid &&
+                  request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'sectionB', 'updatedAt']) &&
+                  request.resource.data.sectionB == null &&
+                  request.resource.data.sectionA == resource.data.sectionA
+                )
+              )
+            )
+          )
+        ) ||
+        (
+          !isMember(resource.data) &&
+          resource.data.memberUids.size() == 1 &&
+          request.resource.data.memberUids is list &&
+          request.resource.data.memberUids.size() == 2 &&
+          request.auth.uid in request.resource.data.memberUids &&
+          request.resource.data.memberUids.hasAll(resource.data.memberUids) &&
+          (
+            (
+              resource.data.sectionA == null &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'sectionA', 'updatedAt']) &&
+              isValidSectionMember(request.resource.data.sectionA, request.auth.uid) &&
+              request.resource.data.sectionB == resource.data.sectionB
+            ) ||
+            (
+              resource.data.sectionB == null &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids', 'sectionB', 'updatedAt']) &&
+              isValidSectionMember(request.resource.data.sectionB, request.auth.uid) &&
+              request.resource.data.sectionA == resource.data.sectionA
+            )
+          )
+        )
+      );
+
+      allow delete: if isSignedIn() && resource.data.creatorUid == request.auth.uid;
+
+      // ===============================================================
+      // Students Subcollection (/workspaces/{workspaceId}/students/{studentDocId})
+      // ===============================================================
+      match /students/{studentDocId} {
+        // Both paired teachers can read all students (Sections A and B)
+        allow read: if isMemberOfWorkspaceId(workspaceId);
+
+        // Write uses ONLY ONE get() call via isAssignedToSection (which also verifies membership)
+        allow create, update: if isAssignedToSection(workspaceId, request.resource.data.section) &&
+          studentDocId == (request.resource.data.section + '_' + string(request.resource.data.roll)) &&
+          isValidStudent(request.resource.data);
+
+        // Delete uses ONLY ONE get() call via isAssignedToSection
+        allow delete: if isAssignedToSection(workspaceId, resource.data.section);
+      }
+    }
+  }
+}

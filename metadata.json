@@ -1,0 +1,8 @@
+{
+  "name": "EduResult Pro",
+  "description": "An offline-first, client-side application for School Result Entry and Compilation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

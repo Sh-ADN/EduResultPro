@@ -1,0 +1,154 @@
+{
+  "entities": {
+    "UserPointer": {
+      "title": "UserPointer",
+      "description": "Stores the active workspaceId for each authenticated teacher to enable automatic reconnection across devices or cleared browser storage.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": ["string", "null"],
+          "description": "Active workspace ID or null if unpaired"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of last pointer update"
+        }
+      },
+      "required": ["workspaceId", "updatedAt"]
+    },
+    "PairCodeLookup": {
+      "title": "PairCodeLookup",
+      "description": "Lookup document mapping a 6-character unambiguous pair code to a workspace.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "6-character uppercase pair code"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Target workspace ID"
+        },
+        "creatorUid": {
+          "type": "string",
+          "description": "UID of the teacher who created the code"
+        },
+        "openSection": {
+          "type": "string",
+          "enum": ["A", "B"],
+          "description": "The section available for the joining partner"
+        },
+        "isFull": {
+          "type": "boolean",
+          "description": "True once the second teacher has joined"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["code", "workspaceId", "creatorUid", "openSection", "isFull", "createdAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Shared workspace between two section teachers (Section A and Section B).",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "pairCode": { "type": "string" },
+        "creatorUid": { "type": "string" },
+        "memberUids": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "sectionA": {
+          "type": ["object", "null"],
+          "properties": {
+            "uid": { "type": "string" },
+            "displayName": { "type": "string" },
+            "email": { "type": "string" },
+            "joinedAt": { "type": "string" }
+          }
+        },
+        "sectionB": {
+          "type": ["object", "null"],
+          "properties": {
+            "uid": { "type": "string" },
+            "displayName": { "type": "string" },
+            "email": { "type": "string" },
+            "joinedAt": { "type": "string" }
+          }
+        },
+        "settings": {
+          "type": "object",
+          "properties": {
+            "minMarks": { "type": "number" },
+            "specConsSortMode": { "type": "string", "enum": ["marks", "failed_then_marks"] },
+            "examType": { "type": "string" },
+            "className": { "type": "string" },
+            "sectionName": { "type": "string" },
+            "teacher1": { "type": "string" },
+            "teacher2": { "type": "string" },
+            "updatedAt": { "type": "string" }
+          }
+        },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": [
+        "workspaceId",
+        "pairCode",
+        "creatorUid",
+        "memberUids",
+        "sectionA",
+        "sectionB",
+        "settings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceStudent": {
+      "title": "WorkspaceStudent",
+      "description": "Individual student mark record scoped by section and roll.",
+      "type": "object",
+      "properties": {
+        "roll": { "type": "integer" },
+        "section": { "type": "string", "enum": ["A", "B"] },
+        "name": { "type": "string" },
+        "totalMarks": { "type": ["integer", "null"] },
+        "failedSubjects": { "type": ["integer", "null"] },
+        "gpa": { "type": ["number", "null"] },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": [
+        "roll",
+        "section",
+        "name",
+        "totalMarks",
+        "failedSubjects",
+        "updatedBy",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserPointer" },
+      "description": "Per-teacher pointer to their active workspaceId"
+    },
+    "/pairCodes/{code}": {
+      "schema": { "$ref": "#/entities/PairCodeLookup" },
+      "description": "6-character pair code lookup documents"
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Two-teacher paired workspace metadata and shared settings"
+    },
+    "/workspaces/{workspaceId}/students/{studentDocId}": {
+      "schema": { "$ref": "#/entities/WorkspaceStudent" },
+      "description": "Per-student marks documents (e.g. A_1 through B_200)"
+    }
+  }
+}

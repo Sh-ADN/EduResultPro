@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+:root {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  color-scheme: light dark;
+}
+
+body {
+  color: #0f172a;
+}
+
+@media print {
+  body {
+    background-color: white !important;
+    color: black !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  
+  @page {
+    margin: 1cm;
+    size: A4 portrait;
+  }
+
+  .print\:hidden {
+    display: none !important;
+  }
+}
