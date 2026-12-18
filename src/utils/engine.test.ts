@@ -10,7 +10,7 @@ import {
   getPendingRolls,
   rankAndClassifyStudents,
 } from './engine';
-import { getGpaGrade } from './bengali';
+import { formatGpaDisplay, getGpaGrade } from './bengali';
 
 function makeStudent(overrides: Partial<Student> & { roll: number; section: 'A' | 'B' }): Student {
   return {
@@ -191,6 +191,11 @@ describe('EduResult Pro ranking, classification, and GPA rules', () => {
 
   it('returns F when failedSubjects > 0 even if stored GPA is high', () => {
     expect(getGpaGrade(5.0, 1)).toBe('F');
+  });
+
+  it('rounds GPA to 2 decimals before picking the letter grade (4.999 -> 5.00 A+)', () => {
+    expect(getGpaGrade(4.999, 0)).toBe('A+');
+    expect(formatGpaDisplay(4.999, 0)).toBe('৫.০০ (A+)');
   });
 
   it('orders Class 6-8 merit list purely by totalMarks descending', () => {

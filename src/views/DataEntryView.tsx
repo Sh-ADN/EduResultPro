@@ -17,6 +17,9 @@ import SnapshotsModal from '../components/SnapshotsModal';
 import type { ConsiderationCategory } from '../types/student';
 import {
   classifyStudent,
+  DEFAULT_LAST_ROLL,
+  getPendingRolls,
+  parseLastRoll,
   parseMaxFailedSubjects,
   rankAndClassifyStudents,
 } from '../utils/engine';
@@ -90,12 +93,21 @@ export default function DataEntryView() {
   const isEditingExamMetaRef = useRef(false);
   const isExamTypeFocusedRef = useRef(false);
   const isExamYearFocusedRef = useRef(false);
+  const isLastRollFocusedRef = useRef(false);
+  const lastRollSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mySectionRef = useRef<SectionType | null>(sync.mySection);
   isEditingExamMetaRef.current = isEditingExamMeta;
+  mySectionRef.current = sync.mySection;
 
   useEffect(() => {
     return () => {
       setSettingsFieldFocus('examType', false);
       setSettingsFieldFocus('examYear', false);
+      setSettingsFieldFocus('lastRollA', false);
+      setSettingsFieldFocus('lastRollB', false);
+      if (lastRollSyncTimerRef.current) {
+        clearTimeout(lastRollSyncTimerRef.current);
+      }
     };
   }, []);
   const [pendingContextChange, setPendingContextChange] =
@@ -106,18 +118,11 @@ export default function DataEntryView() {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<ConsiderationCategory>('all');
   const [lastRollLimit, setLastRollLimit] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('entryLastRoll'));
-    if (Number.isInteger(saved) && saved >= 1 && saved <= 200) {
-      return saved;
-    }
-    return 60;
+    return parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL;
   });
   const [lastRollInput, setLastRollInput] = useState<string>(() => {
-    const saved = Number(localStorage.getItem('entryLastRoll'));
-    if (Number.isInteger(saved) && saved >= 1 && saved <= 200) {
-      return String(saved);
-    }
-    return '60';
+    const saved = parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL;
+    return String(saved);
   });
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [autoBackupFileName, setAutoBackupFileName] = useState<string | null>(null);
@@ -173,6 +178,15 @@ export default function DataEntryView() {
             : 'marks'
         );
       }
+      if (!isLastRollFocusedRef.current && mySectionRef.current) {
+        const ownRemote =
+          mySectionRef.current === 'A' ? detail.lastRollA : detail.lastRollB;
+        const parsedOwn = parseLastRoll(ownRemote);
+        if (parsedOwn !== null) {
+          setLastRollLimit(parsedOwn);
+          setLastRollInput(String(parsedOwn));
+        }
+      }
     };
     const handleBackupRestored = () => {
       const nextClass = localStorage.getItem('className') || '৬ষ্ঠ';
@@ -190,6 +204,10 @@ export default function DataEntryView() {
           ? 'failed_then_marks'
           : 'marks'
       );
+      const restoredLastRoll =
+        parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL;
+      setLastRollLimit(restoredLastRoll);
+      setLastRollInput(String(restoredLastRoll));
     };
     window.addEventListener('eduresult-settings-synced', handleSettingsSync);
     window.addEventListener('eduresult-backup-restored', handleBackupRestored);
@@ -313,6 +331,35 @@ export default function DataEntryView() {
   const isPaired = Boolean(sync.workspace && sync.mySection);
   const isReadOnlyPartnerSection = isPaired && selectedSection !== sync.mySection;
 
+  const myCloudLastRoll = isPaired
+    ? sync.mySection === 'A'
+      ? sync.workspace?.settings?.lastRollA
+      : sync.workspace?.settings?.lastRollB
+    : undefined;
+
+  useEffect(() => {
+    if (!isPaired || isLastRollFocusedRef.current) return;
+    const parsed = parseLastRoll(myCloudLastRoll);
+    if (parsed !== null) {
+      setLastRollLimit(parsed);
+      setLastRollInput(String(parsed));
+    }
+  }, [isPaired, myCloudLastRoll]);
+
+  const partnerCloudLastRoll = isReadOnlyPartnerSection
+    ? selectedSection === 'A'
+      ? sync.workspace?.settings?.lastRollA
+      : sync.workspace?.settings?.lastRollB
+    : undefined;
+
+  const activeSectionLastRoll = isReadOnlyPartnerSection
+    ? (parseLastRoll(partnerCloudLastRoll) ?? DEFAULT_LAST_ROLL)
+    : lastRollLimit;
+
+  const displayedLastRollInput = isReadOnlyPartnerSection
+    ? String(activeSectionLastRoll)
+    : lastRollInput;
+
   // Load all students for the selected section reactively using compound index [section+roll]
   const sectionStudents = useLiveQuery(
     async () => {
@@ -336,16 +383,37 @@ export default function DataEntryView() {
     return maxRoll;
   }, [sectionStudents]);
 
-  const visibleMaxRoll = Math.min(200, Math.max(lastRollLimit, highestRollWithData));
+  const visibleMaxRoll = Math.min(200, Math.max(activeSectionLastRoll, highestRollWithData));
+
+  const pushOwnLastRollToCloud = (nextVal: number, immediate: boolean) => {
+    if (!isPaired || !sync.mySection) return;
+    const payload: Partial<WorkspaceSettings> =
+      sync.mySection === 'A' ? { lastRollA: nextVal } : { lastRollB: nextVal };
+    if (lastRollSyncTimerRef.current) {
+      clearTimeout(lastRollSyncTimerRef.current);
+      lastRollSyncTimerRef.current = null;
+    }
+    if (immediate) {
+      syncWorkspaceSettingsToCloud(payload);
+    } else {
+      lastRollSyncTimerRef.current = setTimeout(() => {
+        lastRollSyncTimerRef.current = null;
+        syncWorkspaceSettingsToCloud(payload);
+      }, 400);
+    }
+  };
 
   const updateLastRollLimit = (nextRoll: number) => {
+    if (isReadOnlyPartnerSection) return;
     const clamped = Math.max(1, Math.min(200, Math.trunc(nextRoll)));
     setLastRollLimit(clamped);
     setLastRollInput(String(clamped));
     localStorage.setItem('entryLastRoll', String(clamped));
+    pushOwnLastRollToCloud(clamped, true);
   };
 
   const handleLastRollInputChange = (raw: string) => {
+    if (isReadOnlyPartnerSection) return;
     setLastRollInput(raw);
     const trimmed = raw.trim();
     if (/^\d+$/.test(trimmed)) {
@@ -353,11 +421,24 @@ export default function DataEntryView() {
       if (num >= 1 && num <= 200) {
         setLastRollLimit(num);
         localStorage.setItem('entryLastRoll', String(num));
+        pushOwnLastRollToCloud(num, false);
       }
     }
   };
 
+  const handleLastRollInputFocus = () => {
+    if (isReadOnlyPartnerSection) return;
+    isLastRollFocusedRef.current = true;
+    if (isPaired && sync.mySection) {
+      setSettingsFieldFocus(sync.mySection === 'A' ? 'lastRollA' : 'lastRollB', true);
+    }
+  };
+
   const handleLastRollInputBlur = () => {
+    isLastRollFocusedRef.current = false;
+    setSettingsFieldFocus('lastRollA', false);
+    setSettingsFieldFocus('lastRollB', false);
+    if (isReadOnlyPartnerSection) return;
     const trimmed = lastRollInput.trim();
     if (/^\d+$/.test(trimmed)) {
       updateLastRollLimit(Number(trimmed));
@@ -367,6 +448,7 @@ export default function DataEntryView() {
   };
 
   const handleShowMoreRolls = () => {
+    if (isReadOnlyPartnerSection) return;
     updateLastRollLimit(Math.min(200, visibleMaxRoll + 20));
   };
 
@@ -385,6 +467,19 @@ export default function DataEntryView() {
     }),
     [minMarks, maxFailedSubjects, isGpaClass]
   );
+
+  // Authoritative pending rolls for the active section (1..max(শেষ রোল, highestRollWithData), excluding বাদ)
+  const pendingRolls = useMemo(() => {
+    if (!sectionStudents) return [];
+    return getPendingRolls(sectionStudents, classificationSettings, {
+      targetSection: selectedSection,
+      lastRoll: activeSectionLastRoll,
+    });
+  }, [sectionStudents, classificationSettings, selectedSection, activeSectionLastRoll]);
+
+  const pendingRollSet = useMemo(() => {
+    return new Set(pendingRolls.map((s) => s.roll));
+  }, [pendingRolls]);
 
   // Feature 1: Memoized category statistics across the entire active section using shared classifyStudent
   const categoryStats = useMemo(() => {
@@ -405,7 +500,6 @@ export default function DataEntryView() {
     let second_consideration = 0;
     let special_consideration = 0;
     let not_passed = 0;
-    let pending = 0;
 
     for (const s of sectionStudents) {
       if (s.excluded === true) continue;
@@ -415,7 +509,6 @@ export default function DataEntryView() {
       else if (category === 'second_consideration') second_consideration++;
       else if (category === 'special_consideration') special_consideration++;
       else if (category === 'not_passed') not_passed++;
-      else if (category === 'pending') pending++;
     }
 
     return {
@@ -425,9 +518,9 @@ export default function DataEntryView() {
       second_consideration,
       special_consideration,
       not_passed,
-      pending,
+      pending: pendingRolls.length,
     };
-  }, [sectionStudents, classificationSettings]);
+  }, [sectionStudents, classificationSettings, pendingRolls]);
 
   // Feature 2: Section-wide Serial Rank Map calculation using shared rankAndClassifyStudents
   const sectionRankMap = useMemo(() => {
@@ -456,8 +549,10 @@ export default function DataEntryView() {
       list = list.filter((s) => s.roll <= visibleMaxRoll);
     }
 
-    // 2. Filter by category using shared classifyStudent
-    if (activeFilter !== 'all') {
+    // 2. Filter by category using authoritative pendingRollSet for 'pending' and classifyStudent otherwise
+    if (activeFilter === 'pending') {
+      list = list.filter((s) => pendingRollSet.has(s.roll));
+    } else if (activeFilter !== 'all') {
       list = list.filter(
         (s) => classifyStudent(s, classificationSettings).category === activeFilter
       );
@@ -495,6 +590,7 @@ export default function DataEntryView() {
     activeFilter,
     searchQuery,
     classificationSettings,
+    pendingRollSet,
     sectionRankMap,
   ]);
 
@@ -822,10 +918,14 @@ export default function DataEntryView() {
               id="entry-last-roll"
               type="text"
               inputMode="numeric"
-              value={lastRollInput}
+              disabled={isReadOnlyPartnerSection}
+              value={displayedLastRollInput}
               onChange={(e) => handleLastRollInputChange(e.target.value)}
+              onFocus={handleLastRollInputFocus}
               onBlur={handleLastRollInputBlur}
-              className="w-12 h-9 text-center font-black text-gray-950 dark:text-white bg-transparent border-b border-gray-400 dark:border-gray-500 focus:border-blue-600 tabular-nums"
+              className={`w-12 h-9 text-center font-black text-gray-950 dark:text-white bg-transparent border-b border-gray-400 dark:border-gray-500 focus:border-blue-600 tabular-nums ${
+                isReadOnlyPartnerSection ? 'opacity-60 cursor-not-allowed' : ''
+              }`}
             />
           </div>
         </div>
@@ -904,7 +1004,8 @@ export default function DataEntryView() {
               />
             ))}
 
-            {visibleMaxRoll < 200 &&
+            {!isReadOnlyPartnerSection &&
+              visibleMaxRoll < 200 &&
               !searchQuery.trim() &&
               (activeFilter === 'all' || activeFilter === 'pending') && (
                 <div className="pt-2 pb-4 flex justify-center">

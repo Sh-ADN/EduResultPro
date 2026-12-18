@@ -152,7 +152,7 @@ export default function App() {
         )}
         {activeTab === 'results' && (
           <ErrorBoundary key="results" scope="view" viewName="চূড়ান্ত ফলাফল">
-            <ResultsView />
+            <ResultsView onGoToEntry={() => setActiveTab('entry')} />
           </ErrorBoundary>
         )}
         {activeTab === 'changelog' && (

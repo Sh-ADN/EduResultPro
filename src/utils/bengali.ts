@@ -17,6 +17,23 @@ export function toBengaliNum(num: number | string | undefined | null): string {
   return strNum.replace(/\d/g, (d) => englishToBengaliMap[d]);
 }
 
+const bengaliToEnglishMap: Record<string, string> = {
+  '০': '0',
+  '১': '1',
+  '২': '2',
+  '৩': '3',
+  '৪': '4',
+  '৫': '5',
+  '৬': '6',
+  '৭': '7',
+  '৮': '8',
+  '৯': '9',
+};
+
+export function toAsciiDigits(str: string): string {
+  return str.replace(/[০-৯]/g, (d) => bengaliToEnglishMap[d]);
+}
+
 export function getDefaultExamYear(): string {
   return toBengaliNum(new Date().getFullYear());
 }
@@ -83,12 +100,13 @@ export function getGpaGrade(gpa?: number, failedSubjects?: number): string {
   if (gpa === undefined || gpa === null || isNaN(gpa)) {
     return '-';
   }
-  if (gpa >= 5.0) return 'A+';
-  if (gpa >= 4.0) return 'A';
-  if (gpa >= 3.5) return 'A-';
-  if (gpa >= 3.0) return 'B';
-  if (gpa >= 2.0) return 'C';
-  if (gpa >= 1.0) return 'D';
+  const roundedGpa = Math.round(Number(gpa) * 100) / 100;
+  if (roundedGpa >= 5.0) return 'A+';
+  if (roundedGpa >= 4.0) return 'A';
+  if (roundedGpa >= 3.5) return 'A-';
+  if (roundedGpa >= 3.0) return 'B';
+  if (roundedGpa >= 2.0) return 'C';
+  if (roundedGpa >= 1.0) return 'D';
   return 'F';
 }
 

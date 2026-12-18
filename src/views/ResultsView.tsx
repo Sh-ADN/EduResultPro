@@ -3,8 +3,10 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, hasAnyStudentMarks, type Student } from '../db';
 import {
   compileResults,
-  formatPendingRollMessage,
+  DEFAULT_LAST_ROLL,
+  formatPendingRollsWarning,
   getPendingRolls,
+  parseLastRoll,
   parseMaxFailedSubjects,
   TIE_BREAKER_RULE,
   CAT_MERIT,
@@ -279,7 +281,11 @@ const MAX_FAILED_OPTIONS: SelectOption<string>[] = [
   })),
 ];
 
-export default function ResultsView() {
+export default function ResultsView({
+  onGoToEntry,
+}: {
+  onGoToEntry?: () => void;
+} = {}) {
   const sync = useSyncState();
   const [results, setResults] = useState<Student[]>([]);
   const [pendingIncomplete, setPendingIncomplete] = useState<Student[]>([]);
@@ -330,6 +336,15 @@ export default function ResultsView() {
 
   const [teacher1, setTeacher1] = useState(() => localStorage.getItem('teacher1') || '');
   const [teacher2, setTeacher2] = useState(() => localStorage.getItem('teacher2') || '');
+  const [localEntryLastRoll, setLocalEntryLastRoll] = useState<number>(
+    () => parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL
+  );
+  const [remoteLastRollA, setRemoteLastRollA] = useState<number | undefined>(() =>
+    parseLastRoll(sync.workspace?.settings?.lastRollA) ?? undefined
+  );
+  const [remoteLastRollB, setRemoteLastRollB] = useState<number | undefined>(() =>
+    parseLastRoll(sync.workspace?.settings?.lastRollB) ?? undefined
+  );
 
   // Confirmation Modal & Export States
   const [pendingAction, setPendingAction] = useState<ActionPromptType | null>(null);
@@ -406,6 +421,17 @@ export default function ResultsView() {
 
   const isClass10 = className === '১০ম';
   const isGpaClass = className === '৯ম' || className === '১০ম';
+  const isPaired = Boolean(sync.workspace && sync.mySection);
+  const partnerSection: 'A' | 'B' | null =
+    isPaired && sync.mySection ? (sync.mySection === 'A' ? 'B' : 'A') : null;
+  const lastRollA = isPaired
+    ? (parseLastRoll(sync.workspace?.settings?.lastRollA ?? remoteLastRollA) ??
+      (sync.mySection === 'A' ? localEntryLastRoll : DEFAULT_LAST_ROLL))
+    : localEntryLastRoll;
+  const lastRollB = isPaired
+    ? (parseLastRoll(sync.workspace?.settings?.lastRollB ?? remoteLastRollB) ??
+      (sync.mySection === 'B' ? localEntryLastRoll : DEFAULT_LAST_ROLL))
+    : localEntryLastRoll;
   const effectiveSectionName = getPrintedSectionLabel(
     className,
     class10Section,
@@ -493,6 +519,16 @@ export default function ResultsView() {
         }
       }
 
+      if (remote.lastRollA !== undefined) {
+        const parsedA = parseLastRoll(remote.lastRollA);
+        if (parsedA !== null) setRemoteLastRollA(parsedA);
+      }
+
+      if (remote.lastRollB !== undefined) {
+        const parsedB = parseLastRoll(remote.lastRollB);
+        if (parsedB !== null) setRemoteLastRollB(parsedB);
+      }
+
       setTimeout(() => {
         isApplyingRemoteSettingsRef.current = false;
       }, 50);
@@ -513,6 +549,9 @@ export default function ResultsView() {
       setClass10Section(restored.class10Section);
       setTeacher1(restored.teacher1);
       setTeacher2(restored.teacher2);
+      setLocalEntryLastRoll(
+        parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL
+      );
       setTopStudentNames(
         readTopNamesForContext(
           buildContextLabel(restored.className, restored.examType, restored.examYear)
@@ -677,7 +716,7 @@ export default function ResultsView() {
     const incomplete = getPendingRolls(
       allStudents,
       { minMarks, maxFailedSubjects, isGpaClass },
-      { targetSection, onlyPartiallyEntered: true }
+      { targetSection, lastRollA, lastRollB }
     );
     if (requestId !== compileRequestIdRef.current) return;
     setResults(compiled);
@@ -685,7 +724,7 @@ export default function ResultsView() {
     setLoading(false);
   };
 
-  // Watch student marks, gpa, and exempt changes (e.g. live sync from partner section) to keep compiled results fresh
+  // Watch student marks, gpa, exempt, and excluded changes (e.g. live sync from partner section) to keep compiled results fresh
   const studentsSignature = useLiveQuery(async () => {
     const all = await db.students.toArray();
     return all
@@ -694,11 +733,12 @@ export default function ResultsView() {
           s.totalMarks !== undefined ||
           s.failedSubjects !== undefined ||
           s.gpa !== undefined ||
-          s.exempt === true
+          s.exempt === true ||
+          s.excluded === true
       )
       .map(
         (s) =>
-          `${s.section}${s.roll}:${s.totalMarks ?? ''}:${s.failedSubjects ?? ''}:${s.gpa ?? ''}:${s.exempt ? 1 : 0}`
+          `${s.section}${s.roll}:${s.totalMarks ?? ''}:${s.failedSubjects ?? ''}:${s.gpa ?? ''}:${s.exempt ? 1 : 0}:${s.excluded ? 1 : 0}`
       )
       .join('|');
   }, []);
@@ -713,6 +753,8 @@ export default function ResultsView() {
     className,
     class10Section,
     isGpaClass,
+    lastRollA,
+    lastRollB,
     restoreTick,
   ]);
 
@@ -1058,6 +1100,12 @@ export default function ResultsView() {
     }
   };
 
+  const pendingWarningText = formatPendingRollsWarning(pendingIncomplete, { isGpaClass });
+  const hasPartnerPending =
+    partnerSection !== null &&
+    pendingIncomplete.some((s) => (s.section || 'A').toUpperCase() === partnerSection);
+  const hasExportWarning = pendingIncomplete.length > 0 || hasMissingTopNames;
+
   const activePrompt = pendingAction ? getPromptConfig(pendingAction) : null;
 
   return (
@@ -1169,9 +1217,23 @@ export default function ResultsView() {
             <input
               id="results-min-marks"
               type="number"
-              min="0"
+              min={0}
+              max={1150}
+              step={1}
               value={minMarks}
-              onChange={(e) => setMinMarks(Number(e.target.value))}
+              onChange={(e) => {
+                if (e.target.validity?.badInput) return;
+                const raw = e.target.value.trim();
+                if (raw === '') {
+                  setMinMarks(0);
+                  return;
+                }
+                if (!/^\d+$/.test(raw)) return;
+                const num = Number(raw);
+                if (Number.isSafeInteger(num) && num >= 0 && num <= 1150) {
+                  setMinMarks(num);
+                }
+              }}
               onFocus={() => handleFieldFocus('minMarks')}
               onBlur={() => handleFieldBlur('minMarks')}
               className="w-full min-h-[40px] h-10 px-3 rounded-lg bg-white dark:bg-slate-900 border-2 border-slate-300 hover:border-slate-400 dark:border-slate-600 text-xs sm:text-sm font-black text-slate-950 dark:text-slate-50 tabular-nums focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 transition-all shadow-2xs"
@@ -1301,10 +1363,24 @@ export default function ResultsView() {
           )}
         </div>
 
-        {/* Tie-Breaker Rule Note (On-screen only) */}
-        <div className="mt-3 pt-2.5 border-t border-slate-200 dark:border-slate-700 flex items-center gap-1.5 text-xs font-bold text-slate-600 dark:text-slate-300">
-          <Info size={13} className="text-blue-600 dark:text-blue-400 shrink-0" />
-          <span>{TIE_BREAKER_RULE}</span>
+        {/* Tie-Breaker Rule & Per-Section শেষ রোল Note (On-screen only) */}
+        <div className="mt-3 pt-2.5 border-t border-slate-200 dark:border-slate-700 space-y-1.5 text-xs font-bold text-slate-600 dark:text-slate-300">
+          <div className="flex items-center gap-1.5">
+            <Info size={13} className="text-blue-600 dark:text-blue-400 shrink-0" />
+            <span>{TIE_BREAKER_RULE}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-slate-700 dark:text-slate-200">
+            <Hash size={13} className="text-slate-600 dark:text-slate-300 shrink-0" />
+            <span>
+              শেষ রোল — ক শাখা: <strong className="font-black">{toBengaliNum(lastRollA)}</strong>, খ শাখা:{' '}
+              <strong className="font-black">{toBengaliNum(lastRollB)}</strong>
+              {isClass10 && (
+                <span className="ml-1.5 text-slate-600 dark:text-slate-300">
+                  (এখন শুধুমাত্র {getBengaliSection(class10Section)} শাখা যাচাই হচ্ছে)
+                </span>
+              )}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -1328,14 +1404,14 @@ export default function ResultsView() {
           {pendingIncomplete.length > 0 && (
             <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border-2 border-amber-400 dark:border-amber-700 text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-100">
               <AlertCircle size={16} className="text-amber-700 dark:text-amber-300 shrink-0 mt-0.5" />
-              <span>
-                অসম্পূর্ণ এন্ট্রি (তালিকায় যুক্ত হয়নি):{' '}
-                <span className="font-black">
-                  {pendingIncomplete
-                    .map((s) => formatPendingRollMessage(s, { isGpaClass }))
-                    .join(', ')}
-                </span>
-              </span>
+              <div className="min-w-0 flex-1 max-h-32 overflow-y-auto pr-1 leading-relaxed">
+                <p className="font-black">{pendingWarningText}</p>
+                {hasPartnerPending && partnerSection && (
+                  <p className="text-xs font-bold text-amber-800 dark:text-amber-200 mt-0.5">
+                    ({getBengaliSection(partnerSection)} শাখা সহকর্মীর — শুধুমাত্র দেখুন)
+                  </p>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -1554,6 +1630,23 @@ export default function ResultsView() {
               {activePrompt.description}
             </p>
 
+            {pendingIncomplete.length > 0 && (
+              <div
+                role="alert"
+                className="mb-3 px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border-2 border-amber-500 dark:border-amber-600 text-amber-950 dark:text-amber-100 text-xs sm:text-sm font-bold flex items-start gap-2"
+              >
+                <AlertCircle size={16} className="text-amber-700 dark:text-amber-300 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1 max-h-36 overflow-y-auto pr-1 leading-relaxed">
+                  <p className="font-black">{pendingWarningText}</p>
+                  {hasPartnerPending && partnerSection && (
+                    <p className="text-xs font-bold text-amber-800 dark:text-amber-200 mt-1">
+                      ({getBengaliSection(partnerSection)} শাখা সহকর্মীর — শুধুমাত্র দেখুন)
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
             {hasMissingTopNames && (
               <div
                 role="alert"
@@ -1595,14 +1688,20 @@ export default function ResultsView() {
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-2.5">
+            <div className="flex flex-wrap items-center justify-end gap-2.5">
               <button
                 type="button"
                 disabled={isProcessingExport}
-                onClick={closeActionPrompt}
+                onClick={() => {
+                  const shouldReturnToEntry = pendingIncomplete.length > 0 && Boolean(onGoToEntry);
+                  closeActionPrompt();
+                  if (shouldReturnToEntry && onGoToEntry) {
+                    onGoToEntry();
+                  }
+                }}
                 className="min-h-[40px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 hover:bg-slate-200/80 dark:bg-slate-700 dark:hover:bg-slate-600 transition-colors cursor-pointer disabled:opacity-50"
               >
-                না, বাতিল করুন
+                {hasExportWarning ? 'এন্ট্রিতে ফিরে যাই' : 'না, বাতিল করুন'}
               </button>
               <button
                 type="button"
@@ -1624,7 +1723,11 @@ export default function ResultsView() {
                 ) : (
                   <>
                     {activePrompt.isShare ? <Share2 size={15} /> : <FileDown size={15} />}
-                    <span>{activePrompt.confirmLabel}</span>
+                    <span>
+                      {hasExportWarning
+                        ? 'এগুলো বাদ দিয়ে চালিয়ে যাই'
+                        : activePrompt.confirmLabel}
+                    </span>
                   </>
                 )}
               </button>

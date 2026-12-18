@@ -38,7 +38,7 @@ import {
   sanitizeSharedSectionName,
   toBengaliNum,
 } from '../utils/bengali';
-import { parseMaxFailedSubjects } from '../utils/engine';
+import { DEFAULT_LAST_ROLL, parseLastRoll, parseMaxFailedSubjects } from '../utils/engine';
 import {
   GPA_DECIMAL_PLACES,
   MAX_GPA,
@@ -118,6 +118,8 @@ export interface WorkspaceSettings {
   sectionName: string;
   teacher1: string;
   teacher2: string;
+  lastRollA?: number;
+  lastRollB?: number;
   updatedBy?: string;
   updatedAt: string;
 }
@@ -268,7 +270,9 @@ export type SettingsFocusField =
   | 'className'
   | 'sectionName'
   | 'teacher1'
-  | 'teacher2';
+  | 'teacher2'
+  | 'lastRollA'
+  | 'lastRollB';
 
 const focusedSettingsFields = new Set<SettingsFocusField>();
 
@@ -378,6 +382,7 @@ export function generatePairCode(): string {
 
 function getDefaultSettingsFromLocal(uid?: string): WorkspaceSettings {
   const savedClass = localStorage.getItem('className');
+  const localLastRoll = parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL;
   return {
     minMarks: Number(localStorage.getItem('minMarks') || 0),
     maxFailedSubjects: parseMaxFailedSubjects(localStorage.getItem('maxFailedSubjects')),
@@ -391,6 +396,8 @@ function getDefaultSettingsFromLocal(uid?: string): WorkspaceSettings {
     sectionName: sanitizeSharedSectionName(localStorage.getItem('sectionName')),
     teacher1: localStorage.getItem('teacher1') || '',
     teacher2: localStorage.getItem('teacher2') || '',
+    lastRollA: localLastRoll,
+    lastRollB: localLastRoll,
     updatedBy: uid || auth.currentUser?.uid || '',
     updatedAt: new Date().toISOString(),
   };
@@ -465,6 +472,16 @@ function applyWorkspaceSettingsToLocalStorage(
     const val = resetClassDependents ? '' : settings.teacher2 ?? '';
     localStorage.setItem('teacher2', val);
     detail.teacher2 = val;
+  }
+
+  const parsedLastRollA = parseLastRoll(settings.lastRollA);
+  if (!isSettingsFieldFocused('lastRollA') && parsedLastRollA !== null) {
+    detail.lastRollA = parsedLastRollA;
+  }
+
+  const parsedLastRollB = parseLastRoll(settings.lastRollB);
+  if (!isSettingsFieldFocused('lastRollB') && parsedLastRollB !== null) {
+    detail.lastRollB = parsedLastRollB;
   }
 
   if (Object.keys(detail).length > 0) {
@@ -580,6 +597,8 @@ function parseWorkspaceSettings(raw: unknown): WorkspaceSettings | undefined {
         : DEFAULT_COMBINED_SECTION_NAME,
     teacher1: typeof raw.teacher1 === 'string' ? raw.teacher1 : '',
     teacher2: typeof raw.teacher2 === 'string' ? raw.teacher2 : '',
+    lastRollA: parseLastRoll(raw.lastRollA) ?? undefined,
+    lastRollB: parseLastRoll(raw.lastRollB) ?? undefined,
     updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : undefined,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
   };
@@ -2831,6 +2850,15 @@ export async function syncWorkspaceSettingsToCloud(
   );
   const curSectionName = sanitizeSharedSectionName(cur.sectionName);
 
+  const nextLastRollA =
+    partialSettings.lastRollA !== undefined
+      ? (parseLastRoll(partialSettings.lastRollA) ?? undefined)
+      : (parseLastRoll(cur.lastRollA) ?? undefined);
+  const nextLastRollB =
+    partialSettings.lastRollB !== undefined
+      ? (parseLastRoll(partialSettings.lastRollB) ?? undefined)
+      : (parseLastRoll(cur.lastRollB) ?? undefined);
+
   const newSettings = {
     minMarks: partialSettings.minMarks ?? cur.minMarks,
     maxFailedSubjects: nextMaxFailed,
@@ -2841,6 +2869,8 @@ export async function syncWorkspaceSettingsToCloud(
     sectionName: nextSectionName,
     teacher1: partialSettings.teacher1 ?? cur.teacher1,
     teacher2: partialSettings.teacher2 ?? cur.teacher2,
+    ...(nextLastRollA !== undefined ? { lastRollA: nextLastRollA } : {}),
+    ...(nextLastRollB !== undefined ? { lastRollB: nextLastRollB } : {}),
   };
 
   if (
@@ -2853,7 +2883,9 @@ export async function syncWorkspaceSettingsToCloud(
     cur.className === newSettings.className &&
     curSectionName === newSettings.sectionName &&
     cur.teacher1 === newSettings.teacher1 &&
-    cur.teacher2 === newSettings.teacher2
+    cur.teacher2 === newSettings.teacher2 &&
+    (parseLastRoll(cur.lastRollA) ?? undefined) === nextLastRollA &&
+    (parseLastRoll(cur.lastRollB) ?? undefined) === nextLastRollB
   ) {
     return;
   }

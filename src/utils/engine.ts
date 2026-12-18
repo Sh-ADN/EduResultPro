@@ -37,6 +37,17 @@ export interface StudentClassification {
   isIncomplete: boolean;
 }
 
+export const DEFAULT_LAST_ROLL = 60;
+
+export function parseLastRoll(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  const intVal = Math.trunc(num);
+  if (intVal < 1 || intVal > 200) return null;
+  return intVal;
+}
+
 export function parseMaxFailedSubjects(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === '' || raw === 'N/A' || raw === 'na') {
     return null;
@@ -214,40 +225,157 @@ export function classifyStudent(
   };
 }
 
+function hasAnyStudentData(
+  s: Pick<Student, 'totalMarks' | 'failedSubjects' | 'gpa' | 'exempt' | 'excluded'>
+): boolean {
+  return (
+    hasValidNumber(s.totalMarks) ||
+    hasValidNumber(s.failedSubjects) ||
+    hasValidNumber(s.gpa) ||
+    s.exempt === true ||
+    s.excluded === true
+  );
+}
+
 /**
  * Returns incomplete/pending students (sorted by roll, then section ক first).
- * - Includes Class 9 & 10 students with 0 failed subjects and no GPA (if not exempt).
- * - Handles exempt students (pending only if totalMarks is missing).
- * - When `onlyPartiallyEntered` is true, excludes completely blank unused rows.
+ * For each checked section, every roll from 1 up to max(lastRoll, highestRollWithData)
+ * that is NOT excluded and is missing total marks, failed-subject count, or
+ * (Classes 9-10, failed = 0, not exempt) GPA is pending — INCLUDING completely blank rolls.
  */
 export function getPendingRolls(
   students: Student[],
   settings: ClassificationSettings = {},
   options?: {
     targetSection?: string;
+    lastRoll?: number;
+    lastRollA?: number;
+    lastRollB?: number;
+    /** @deprecated Ignored; blank rolls up to শেষ রোল are always checked. */
     onlyPartiallyEntered?: boolean;
   }
 ): Student[] {
   const targetSection = options?.targetSection;
-  const onlyPartial = options?.onlyPartiallyEntered === true;
+  const sectionsToCheck: ('A' | 'B')[] =
+    targetSection === 'A'
+      ? ['A']
+      : targetSection === 'B'
+      ? ['B']
+      : ['A', 'B'];
 
-  return students
-    .filter((s) => {
-      if (targetSection && s.section !== targetSection) return false;
-      if (s.excluded === true) return false;
-      const cls = classifyStudent(s, settings);
-      if (!cls.isIncomplete) return false;
-      if (onlyPartial) {
-        return (
-          hasValidNumber(s.totalMarks) ||
-          hasValidNumber(s.failedSubjects) ||
-          hasValidNumber(s.gpa) ||
-          s.exempt === true
-        );
+  const getConfiguredLastRoll = (sec: 'A' | 'B'): number | undefined => {
+    const specific = sec === 'A' ? options?.lastRollA : options?.lastRollB;
+    const raw = specific ?? options?.lastRoll;
+    return raw !== undefined ? (parseLastRoll(raw) ?? undefined) : undefined;
+  };
+
+  const pending: Student[] = [];
+
+  for (const sec of sectionsToCheck) {
+    const sectionRows = students.filter((s) => s.section === sec);
+    const byRoll = new Map<number, Student>();
+    let highestRollWithData = 0;
+
+    for (const s of sectionRows) {
+      if (!byRoll.has(s.roll)) {
+        byRoll.set(s.roll, s);
       }
-      return true;
-    })
-    .sort(compareByRollAndSection);
+      if (hasAnyStudentData(s) && s.roll > highestRollWithData) {
+        highestRollWithData = s.roll;
+      }
+    }
+
+    const configuredLastRoll = getConfiguredLastRoll(sec);
+    const limit = Math.min(200, Math.max(configuredLastRoll ?? 0, highestRollWithData));
+    if (limit <= 0) continue;
+
+    if (configuredLastRoll !== undefined) {
+      for (let roll = 1; roll <= limit; roll++) {
+        const student = byRoll.get(roll) ?? { roll, section: sec };
+        if (student.excluded === true) continue;
+        if (classifyStudent(student, settings).isIncomplete) {
+          pending.push(student);
+        }
+      }
+    } else {
+      for (const student of byRoll.values()) {
+        if (student.roll < 1 || student.roll > limit) continue;
+        if (student.excluded === true) continue;
+        if (classifyStudent(student, settings).isIncomplete) {
+          pending.push(student);
+        }
+      }
+    }
+  }
+
+  return pending.sort(compareByRollAndSection);
+}
+
+/**
+ * Returns what data is missing for a pending student in Bengali (used in export warnings).
+ */
+export function getMissingFieldsDescription(
+  student: Pick<Student, 'totalMarks' | 'failedSubjects' | 'gpa' | 'exempt'>,
+  settings: Pick<ClassificationSettings, 'isGpaClass'> = {}
+): string {
+  const missing: string[] = [];
+
+  if (!hasValidNumber(student.totalMarks)) {
+    missing.push('মোট নম্বর');
+  }
+  if (student.exempt !== true && !hasValidNumber(student.failedSubjects)) {
+    missing.push('ফেইল সংখ্যা');
+  }
+  if (
+    settings.isGpaClass &&
+    student.failedSubjects === 0 &&
+    student.exempt !== true &&
+    !hasValidNumber(student.gpa)
+  ) {
+    missing.push('জিপিএ');
+  }
+
+  return missing.length > 0 ? `${missing.join(' ও ')} বাকি` : 'তথ্য বাকি';
+}
+
+/**
+ * Formats pending rolls grouped by section for the pre-export warning dialog, e.g.:
+ * "ক শাখার রোল ৫৬ (মোট নম্বর ও ফেইল সংখ্যা বাকি), ৭২ (জিপিএ বাকি) এবং খ শাখার রোল ৭৩ (মোট নম্বর ও ফেইল সংখ্যা বাকি) এখনো এন্ট্রি হয়নি।"
+ */
+export function formatPendingRollsWarning(
+  pendingRolls: Pick<Student, 'roll' | 'section' | 'totalMarks' | 'failedSubjects' | 'gpa' | 'exempt'>[],
+  settings: Pick<ClassificationSettings, 'isGpaClass'> = {}
+): string {
+  if (pendingRolls.length === 0) return '';
+
+  const bySection = new Map<string, typeof pendingRolls>();
+  for (const s of pendingRolls) {
+    const sec = (s.section || 'A').toUpperCase();
+    const list = bySection.get(sec);
+    if (list) {
+      list.push(s);
+    } else {
+      bySection.set(sec, [s]);
+    }
+  }
+
+  const sectionOrder = ['A', 'B', ...Array.from(bySection.keys()).filter((k) => k !== 'A' && k !== 'B')];
+  const sectionPhrases: string[] = [];
+
+  for (const sec of sectionOrder) {
+    const list = bySection.get(sec);
+    if (!list || list.length === 0) continue;
+    const sorted = [...list].sort((a, b) => a.roll - b.roll);
+    const rollDescriptions = sorted.map(
+      (s) => `${toBengaliNum(s.roll)} (${getMissingFieldsDescription(s, settings)})`
+    );
+    sectionPhrases.push(
+      `${getBengaliSection(sec)} শাখার রোল ${rollDescriptions.join(', ')}`
+    );
+  }
+
+  if (sectionPhrases.length === 0) return '';
+  return `${sectionPhrases.join(' এবং ')} এখনো এন্ট্রি হয়নি।`;
 }
 
 /**

@@ -2,11 +2,12 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { type Student } from '../db';
 import { clsx } from 'clsx';
-import { CheckCircle2, Save, Trophy, Medal, Lock, ShieldCheck, X } from 'lucide-react';
+import { CheckCircle2, Save, Trophy, Medal, Lock, ShieldCheck, X, UserX } from 'lucide-react';
 import {
   formatStudentRoll,
   getBengaliSection,
   getGpaGrade,
+  toAsciiDigits,
   toBengaliNum,
 } from '../utils/bengali';
 import { CATEGORY_DEFINITIONS } from '../types/student';
@@ -50,7 +51,7 @@ const MARKS_ERROR_MSG = `${toBengaliNum(MIN_TOTAL_MARKS)}–${toBengaliNum(MAX_T
 const GPA_ERROR_MSG = `${toBengaliNum(MIN_GPA)}–${toBengaliNum(MAX_GPA)} এর মধ্যে জিপিএ দিন`;
 
 function validateTotalMarksInput(raw: string): MarksValidationResult {
-  const trimmed = raw.trim();
+  const trimmed = toAsciiDigits(raw).trim();
   if (trimmed === '') {
     return { isValid: true, value: undefined };
   }
@@ -66,7 +67,7 @@ function validateTotalMarksInput(raw: string): MarksValidationResult {
 }
 
 function validateGpaInput(raw: string): GpaValidationResult {
-  const trimmed = raw.trim();
+  const trimmed = toAsciiDigits(raw).trim();
   if (trimmed === '') {
     return {
       isValid: true,
@@ -135,6 +136,7 @@ const StudentRow = React.memo(function StudentRow({
   const [failedSubjects, setFailedSubjects] = useState<number | undefined>(student.failedSubjects);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [exemptSheetStep, setExemptSheetStep] = useState<'closed' | 'action' | 'confirm'>('closed');
+  const [confirmActionType, setConfirmActionType] = useState<'exempt' | 'excluded'>('exempt');
   const [isPressingRollBadge, setIsPressingRollBadge] = useState(false);
 
   const marksFocusedRef = useRef(false);
@@ -426,10 +428,29 @@ const StudentRow = React.memo(function StudentRow({
     saveToDb({ exempt: nextExempt });
   };
 
+  const handleConfirmExcludedChange = () => {
+    if (readOnly) return;
+    const nextExcluded = student.excluded === true ? undefined : true;
+    setExemptSheetStep('closed');
+    if (nextExcluded === true && student.exempt === true) {
+      saveToDb({ excluded: true, exempt: undefined });
+    } else {
+      saveToDb({ excluded: nextExcluded });
+    }
+  };
+
   const marksValidation = validateTotalMarksInput(totalMarks);
   const gpaValidation = validateGpaInput(gpa);
 
   const isExemptSaved = student.exempt === true;
+  const isExcludedSaved = student.excluded === true;
+  const hasSavedMarks =
+    student.totalMarks !== undefined && student.totalMarks !== null && !isNaN(student.totalMarks);
+  const hasSavedOtherData =
+    (student.failedSubjects !== undefined &&
+      student.failedSubjects !== null &&
+      !isNaN(student.failedSubjects)) ||
+    (student.gpa !== undefined && student.gpa !== null && !isNaN(student.gpa));
   const rollLabel = `${getBengaliSection(student.section)}-${toBengaliNum(student.roll)}`;
   const showGpaInput = isGpaClass && failedSubjects === 0 && !isExemptSaved;
 
@@ -441,6 +462,7 @@ const StudentRow = React.memo(function StudentRow({
       failedSubjects: student.failedSubjects,
       gpa: student.gpa,
       exempt: student.exempt,
+      excluded: student.excluded,
     },
     {
       minMarks,
@@ -454,13 +476,14 @@ const StudentRow = React.memo(function StudentRow({
 
   const isMerit = category === 'merit';
   const isNotPassed = category === 'not_passed';
-  const isExemptPassed = student.exempt === true && !classification.isIncomplete;
+  const isExemptPassed = !isExcludedSaved && student.exempt === true && !classification.isIncomplete;
   const isConsWithFails =
     !isExemptPassed &&
     (category === 'first_consideration' ||
       category === 'second_consideration' ||
       category === 'special_consideration');
   const needsGpaHint =
+    !isExcludedSaved &&
     isGpaClass &&
     student.exempt !== true &&
     student.failedSubjects === 0 &&
@@ -480,18 +503,26 @@ const StudentRow = React.memo(function StudentRow({
     <div
       className={clsx(
         'flex flex-col lg:flex-row items-start lg:items-center p-3 sm:p-3.5 mb-2 rounded-xl shadow-xs transition-all duration-150 gap-3 sm:gap-4 border-2',
-        isNotPassed &&
+        isExcludedSaved &&
+          'opacity-60 border-gray-300 dark:border-gray-600 bg-gray-100/80 dark:bg-slate-900/70',
+        !isExcludedSaved &&
+          isNotPassed &&
           'border-rose-500 dark:border-rose-500 bg-rose-50/70 dark:bg-rose-950/35 hover:border-rose-600 shadow-rose-500/10',
-        isExemptPassed &&
+        !isExcludedSaved &&
+          isExemptPassed &&
           'border-teal-500 dark:border-teal-500 bg-teal-50/60 dark:bg-teal-950/35 hover:border-teal-600 shadow-teal-500/10',
-        isMerit &&
+        !isExcludedSaved &&
+          isMerit &&
           'border-blue-500 dark:border-blue-500 bg-blue-50/60 dark:bg-slate-900 hover:border-blue-600 shadow-blue-500/10',
-        isConsWithFails &&
+        !isExcludedSaved &&
+          isConsWithFails &&
           'border-amber-500 dark:border-amber-500 bg-amber-50/60 dark:bg-amber-950/40 hover:border-amber-600 shadow-amber-500/10',
-        category === 'pending' &&
+        !isExcludedSaved &&
+          category === 'pending' &&
           student.exempt !== true &&
           'border-gray-300 dark:border-gray-600 bg-white dark:bg-slate-900 hover:border-gray-400 dark:hover:border-gray-500',
-        category === 'pending' &&
+        !isExcludedSaved &&
+          category === 'pending' &&
           student.exempt === true &&
           'border-teal-400 dark:border-teal-700 bg-teal-50/30 dark:bg-slate-900'
       )}
@@ -559,6 +590,24 @@ const StudentRow = React.memo(function StudentRow({
 
         {/* Visible Status Badges (derived strictly from SAVED student record) */}
         <div className="flex items-center gap-1.5 shrink-0 lg:ml-auto flex-wrap justify-end">
+          {isExcludedSaved && (
+            <button
+              type="button"
+              disabled={readOnly}
+              onClick={openExemptSheet}
+              title={readOnly ? undefined : 'বাদ অবস্থা পরিবর্তন করতে ট্যাপ করুন'}
+              className={clsx(
+                'inline-flex items-center gap-1 min-h-[40px] text-xs font-black px-2.5 py-1 rounded-md border-2 bg-rose-100 dark:bg-rose-950 text-rose-950 dark:text-rose-200 border-rose-500 dark:border-rose-600 whitespace-nowrap transition-colors',
+                readOnly
+                  ? 'cursor-default'
+                  : 'cursor-pointer hover:bg-rose-200 dark:hover:bg-rose-900'
+              )}
+            >
+              <UserX size={13} className="shrink-0" />
+              বাদ
+            </button>
+          )}
+
           {isExemptSaved && (
             <button
               type="button"
@@ -846,7 +895,10 @@ const StudentRow = React.memo(function StudentRow({
                 <div className="space-y-2.5">
                   <button
                     type="button"
-                    onClick={() => setExemptSheetStep('confirm')}
+                    onClick={() => {
+                      setConfirmActionType('exempt');
+                      setExemptSheetStep('confirm');
+                    }}
                     className={clsx(
                       'w-full min-h-[44px] py-3 px-4 rounded-xl text-sm sm:text-base font-black border-2 flex items-center justify-center gap-2 transition-colors cursor-pointer',
                       isExemptSaved
@@ -861,13 +913,29 @@ const StudentRow = React.memo(function StudentRow({
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setConfirmActionType('excluded');
+                      setExemptSheetStep('confirm');
+                    }}
+                    className={clsx(
+                      'w-full min-h-[44px] py-3 px-4 rounded-xl text-sm sm:text-base font-black border-2 flex items-center justify-center gap-2 transition-colors cursor-pointer',
+                      isExcludedSaved
+                        ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-950/60 dark:hover:bg-emerald-950 dark:text-emerald-100 dark:border-emerald-700'
+                        : 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700'
+                    )}
+                  >
+                    <UserX size={18} className="shrink-0" />
+                    <span>{isExcludedSaved ? 'বাদ বাতিল করুন' : 'বাদ দিন'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setExemptSheetStep('closed')}
                     className="w-full min-h-[44px] py-2.5 px-4 rounded-xl text-sm font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-100 cursor-pointer"
                   >
                     বাতিল
                   </button>
                 </div>
-              ) : (
+              ) : confirmActionType === 'exempt' ? (
                 <div className="space-y-4">
                   <p className="text-sm font-semibold leading-relaxed text-slate-800 dark:text-slate-100 bg-teal-50/70 dark:bg-teal-950/40 border border-teal-300 dark:border-teal-800 rounded-xl p-3.5">
                     {isExemptSaved
@@ -890,6 +958,49 @@ const StudentRow = React.memo(function StudentRow({
                         isExemptSaved
                           ? 'bg-rose-600 hover:bg-rose-700'
                           : 'bg-teal-600 hover:bg-teal-700'
+                      )}
+                    >
+                      নিশ্চিত করুন
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="text-sm font-semibold leading-relaxed text-slate-800 dark:text-slate-100 bg-rose-50/70 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 rounded-xl p-3.5 space-y-2">
+                    <p>
+                      {isExcludedSaved
+                        ? `রোল ${rollLabel}-কে পুনরায় ফলাফল তালিকায় ফিরিয়ে আনা হবে।`
+                        : `রোল ${rollLabel} কে ফলাফল থেকে বাদ দেওয়া হবে। তিনি র‍্যাংকিং ও ফলাফল তালিকায় গণ্য হবেন না।`}
+                    </p>
+                    {!isExcludedSaved && (hasSavedMarks || hasSavedOtherData) && (
+                      <p className="text-xs font-bold text-amber-900 dark:text-amber-200 bg-amber-100/80 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 rounded-lg px-2.5 py-1.5">
+                        {hasSavedMarks
+                          ? 'এই রোলের নম্বর ইতিমধ্যে এন্ট্রি করা আছে।'
+                          : 'এই রোলের তথ্য ইতিমধ্যে এন্ট্রি করা আছে।'}
+                      </p>
+                    )}
+                    {!isExcludedSaved && isExemptSaved && (
+                      <p className="text-xs font-bold text-teal-900 dark:text-teal-200 bg-teal-100/80 dark:bg-teal-950/60 border border-teal-300 dark:border-teal-700 rounded-lg px-2.5 py-1.5">
+                        একই সাথে এই শিক্ষার্থীর বিশেষ ছাড় বাতিল করা হবে।
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-end gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setExemptSheetStep('closed')}
+                      className="min-h-[40px] px-4 py-2 rounded-xl text-sm font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-100 cursor-pointer"
+                    >
+                      বাতিল
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmExcludedChange}
+                      className={clsx(
+                        'min-h-[40px] px-4 py-2 rounded-xl text-sm font-black text-white cursor-pointer transition-colors',
+                        isExcludedSaved
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'bg-rose-600 hover:bg-rose-700'
                       )}
                     >
                       নিশ্চিত করুন
