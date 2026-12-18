@@ -42,7 +42,7 @@ export default function PWAInstallBanner() {
                 <p className="text-xs sm:text-sm font-bold text-white truncate">
                   ফলাফল বিবরণী অ্যাপ ইনস্টল করুন
                 </p>
-                <p className="text-[11px] text-slate-300 truncate">
+                <p className="text-xs text-slate-300 truncate">
                   অফলাইনে দ্রুত ব্যবহার ও অটো-সিঙ্ক সুবিধা পান
                 </p>
               </div>
@@ -55,14 +55,14 @@ export default function PWAInstallBanner() {
                 className="min-h-[44px] px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 active:scale-[0.98] text-white font-semibold text-xs flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
               >
                 <Download size={14} className="shrink-0" />
-                <span>Install</span>
+                <span>ইনস্টল</span>
               </button>
               <button
                 type="button"
                 onClick={dismissBanner}
-                aria-label="Dismiss install banner"
-                title="Dismiss"
-                className="min-h-[44px] min-w-[44px] rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors cursor-pointer"
+                aria-label="ইনস্টল বার্তা বন্ধ করুন"
+                title="বন্ধ করুন"
+                className="min-h-[44px] min-w-[44px] rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors cursor-pointer"
               >
                 <X size={18} />
               </button>
@@ -74,22 +74,22 @@ export default function PWAInstallBanner() {
       {/* iOS / iPadOS Safari "Add to Home Screen" Guide Modal */}
       {showIOSGuide && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs p-0 sm:p-4 print:hidden">
-          <div className="w-full max-w-md bg-white dark:bg-gray-900 rounded-t-3xl sm:rounded-2xl border border-gray-200 dark:border-gray-800 shadow-2xl p-5 animate-in slide-in-from-bottom duration-200">
+          <div className="w-full max-w-md bg-white dark:bg-gray-900 rounded-t-3xl sm:rounded-2xl border border-gray-200 dark:border-gray-800 shadow-2xl p-5">
             <div className="w-10 h-1.5 bg-gray-300 dark:bg-gray-700 rounded-full mx-auto mb-3 sm:hidden" />
             <div className="flex items-start justify-between gap-3 mb-3">
               <div>
                 <h3 className="text-base font-bold text-gray-900 dark:text-white">
                   হোম স্ক্রিনে &ldquo;ফলাফল বিবরণী&rdquo; যোগ করুন
                 </h3>
-                <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                <p className="text-xs text-gray-600 dark:text-gray-300 mt-0.5">
                   iPhone বা iPad-এ অফলাইন অ্যাপ হিসেবে ইনস্টল করতে নিচের ধাপ দুটি অনুসরণ করুন:
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setShowIOSGuide(false)}
-                aria-label="Close guide"
-                className="min-h-[44px] min-w-[44px] -mr-2 -mt-2 rounded-xl text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 flex items-center justify-center cursor-pointer"
+                aria-label="নির্দেশিকা বন্ধ করুন"
+                className="min-h-[44px] min-w-[44px] -mr-2 -mt-2 rounded-xl text-gray-600 hover:text-gray-900 dark:text-gray-300 dark:hover:text-white flex items-center justify-center cursor-pointer"
               >
                 <X size={20} />
               </button>
@@ -125,7 +125,7 @@ export default function PWAInstallBanner() {
               onClick={() => setShowIOSGuide(false)}
               className="w-full min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm transition-colors cursor-pointer"
             >
-              বুঝেছি (Got It)
+              বুঝেছি
             </button>
           </div>
         </div>

@@ -1,4 +1,5 @@
 import { db, type Student } from '../db';
+import { getBengaliSection, toBengaliNum } from './bengali';
 
 export const CAT_MERIT = 'মেধাতালিকা';
 export const CAT_1ST_CONS = '১ম বিবেচনা';
@@ -6,110 +7,429 @@ export const CAT_2ND_CONS = '২য় বিবেচনা';
 export const CAT_SPEC_CONS = 'বিশেষ বিবেচনা';
 export const CAT_NOT_PASSED = 'অনুত্তীর্ণ';
 
-export async function compileResults(
-  minimumMarks: number = 0,
-  specConsSortMode: 'marks' | 'failed_then_marks' = 'marks',
-  targetSection?: string,
-  isGpaClass: boolean = false
-) {
-  const allStudents = await db.students.toArray();
+export const TIE_BREAKER_RULE =
+  'সমান নম্বর (ও ৯ম–১০ম শ্রেণিতে সমান GPA) হলে কম রোল আগে, এবং রোল সমান হলে শাখা ক আগে গণ্য হবে।';
 
-  // Filter out students who haven't been entered yet (no marks)
-  // If targetSection is specified (e.g. for Class 10 'A' or 'B'), filter by section
-  const validStudents = allStudents.filter(
-    (s) =>
-      s.totalMarks !== undefined &&
-      s.failedSubjects !== undefined &&
-      (!targetSection || s.section === targetSection)
-  );
+export type StudentCategoryKey =
+  | 'merit'
+  | 'first_consideration'
+  | 'second_consideration'
+  | 'special_consideration'
+  | 'not_passed'
+  | 'pending';
 
-  // Separate into categories
+export interface ClassificationSettings {
+  minMarks?: number;
+  maxFailedSubjects?: number | null;
+  isGpaClass?: boolean;
+}
+
+export interface RankingSettings extends ClassificationSettings {
+  specConsSortMode?: 'marks' | 'failed_then_marks';
+  targetSection?: string;
+}
+
+export interface StudentClassification {
+  category: StudentCategoryKey;
+  banglaCategory: string | null;
+  isPassed: boolean;
+  isExempt: boolean;
+  isIncomplete: boolean;
+}
+
+export function parseMaxFailedSubjects(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '' || raw === 'N/A' || raw === 'na') {
+    return null;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  const intVal = Math.trunc(num);
+  if (intVal < 0 || intVal > 8) return null;
+  return intVal;
+}
+
+export function roundGpa2(gpa?: number | null): number {
+  if (gpa === undefined || gpa === null || Number.isNaN(Number(gpa))) {
+    return 0;
+  }
+  return Math.round(Number(gpa) * 100) / 100;
+}
+
+function getRoundedGpaHundredths(gpa?: number | null): number {
+  return Math.round(roundGpa2(gpa) * 100);
+}
+
+/**
+ * Shared tie-breaker rule used everywhere:
+ * lower roll number first; equal rolls -> section 'A' (ক) first.
+ */
+export function compareByRollAndSection(
+  a: Pick<Student, 'roll' | 'section'>,
+  b: Pick<Student, 'roll' | 'section'>
+): number {
+  if (a.roll !== b.roll) {
+    return a.roll - b.roll;
+  }
+  const secA = (a.section || 'A').toUpperCase();
+  const secB = (b.section || 'A').toUpperCase();
+  if (secA === secB) return 0;
+  if (secA === 'A') return -1;
+  if (secB === 'A') return 1;
+  return secA.localeCompare(secB);
+}
+
+function hasValidNumber(val: number | undefined | null): val is number {
+  return val !== undefined && val !== null && !Number.isNaN(Number(val));
+}
+
+/**
+ * Single pure classification function used across Data Entry, Results, and compileResults.
+ */
+export function classifyStudent(
+  student: Pick<Student, 'totalMarks' | 'failedSubjects' | 'gpa' | 'exempt' | 'excluded'>,
+  settings: ClassificationSettings = {}
+): StudentClassification {
+  if (student.excluded === true) {
+    return {
+      category: 'pending',
+      banglaCategory: null,
+      isPassed: false,
+      isExempt: false,
+      isIncomplete: false,
+    };
+  }
+
+  const isExempt = student.exempt === true;
+  const hasMarks = hasValidNumber(student.totalMarks);
+  const hasFails = hasValidNumber(student.failedSubjects);
+  const hasGpa = hasValidNumber(student.gpa);
+  const isGpaClass = settings.isGpaClass === true;
+
+  // Exempt student: needs only total marks entered; ignores Min. Marks & max failed filter;
+  // counts as passed and is placed in বিশেষ বিবেচনা (after all normal students of that group).
+  if (isExempt) {
+    if (!hasMarks) {
+      return {
+        category: 'pending',
+        banglaCategory: null,
+        isPassed: false,
+        isExempt: true,
+        isIncomplete: true,
+      };
+    }
+    return {
+      category: 'special_consideration',
+      banglaCategory: CAT_SPEC_CONS,
+      isPassed: true,
+      isExempt: true,
+      isIncomplete: false,
+    };
+  }
+
+  // Normal student completeness check
+  if (!hasMarks || !hasFails) {
+    return {
+      category: 'pending',
+      banglaCategory: null,
+      isPassed: false,
+      isExempt: false,
+      isIncomplete: true,
+    };
+  }
+
+  const failedSubjects = Number(student.failedSubjects);
+
+  // Classes 9 and 10: 0 failed subjects without GPA (and not exempt) is incomplete
+  if (isGpaClass && failedSubjects === 0 && !hasGpa) {
+    return {
+      category: 'pending',
+      banglaCategory: null,
+      isPassed: false,
+      isExempt: false,
+      isIncomplete: true,
+    };
+  }
+
+  const totalMarks = Number(student.totalMarks);
+  const minMarks = settings.minMarks ?? 0;
+  const maxFailed = parseMaxFailedSubjects(settings.maxFailedSubjects);
+
+  // Min. Marks and max failed subjects each apply independently
+  if (totalMarks < minMarks) {
+    return {
+      category: 'not_passed',
+      banglaCategory: CAT_NOT_PASSED,
+      isPassed: false,
+      isExempt: false,
+      isIncomplete: false,
+    };
+  }
+
+  if (maxFailed !== null && failedSubjects > maxFailed) {
+    return {
+      category: 'not_passed',
+      banglaCategory: CAT_NOT_PASSED,
+      isPassed: false,
+      isExempt: false,
+      isIncomplete: false,
+    };
+  }
+
+  if (failedSubjects === 0) {
+    return {
+      category: 'merit',
+      banglaCategory: CAT_MERIT,
+      isPassed: true,
+      isExempt: false,
+      isIncomplete: false,
+    };
+  }
+
+  if (failedSubjects === 1) {
+    return {
+      category: 'first_consideration',
+      banglaCategory: CAT_1ST_CONS,
+      isPassed: true,
+      isExempt: false,
+      isIncomplete: false,
+    };
+  }
+
+  if (failedSubjects === 2) {
+    return {
+      category: 'second_consideration',
+      banglaCategory: CAT_2ND_CONS,
+      isPassed: true,
+      isExempt: false,
+      isIncomplete: false,
+    };
+  }
+
+  return {
+    category: 'special_consideration',
+    banglaCategory: CAT_SPEC_CONS,
+    isPassed: true,
+    isExempt: false,
+    isIncomplete: false,
+  };
+}
+
+/**
+ * Returns incomplete/pending students (sorted by roll, then section ক first).
+ * - Includes Class 9 & 10 students with 0 failed subjects and no GPA (if not exempt).
+ * - Handles exempt students (pending only if totalMarks is missing).
+ * - When `onlyPartiallyEntered` is true, excludes completely blank unused rows.
+ */
+export function getPendingRolls(
+  students: Student[],
+  settings: ClassificationSettings = {},
+  options?: {
+    targetSection?: string;
+    onlyPartiallyEntered?: boolean;
+  }
+): Student[] {
+  const targetSection = options?.targetSection;
+  const onlyPartial = options?.onlyPartiallyEntered === true;
+
+  return students
+    .filter((s) => {
+      if (targetSection && s.section !== targetSection) return false;
+      if (s.excluded === true) return false;
+      const cls = classifyStudent(s, settings);
+      if (!cls.isIncomplete) return false;
+      if (onlyPartial) {
+        return (
+          hasValidNumber(s.totalMarks) ||
+          hasValidNumber(s.failedSubjects) ||
+          hasValidNumber(s.gpa) ||
+          s.exempt === true
+        );
+      }
+      return true;
+    })
+    .sort(compareByRollAndSection);
+}
+
+/**
+ * Formats an incomplete student's pending-roll display message.
+ */
+export function formatPendingRollMessage(
+  student: Pick<Student, 'roll' | 'section' | 'totalMarks' | 'failedSubjects' | 'gpa' | 'exempt'>,
+  settings: Pick<ClassificationSettings, 'isGpaClass'> = {}
+): string {
+  const label = `${getBengaliSection(student.section)}-${toBengaliNum(student.roll)}`;
+  const missing: string[] = [];
+
+  if (!hasValidNumber(student.totalMarks)) {
+    missing.push('নম্বর');
+  }
+  if (student.exempt !== true && !hasValidNumber(student.failedSubjects)) {
+    missing.push('ফেইল');
+  }
+  if (
+    settings.isGpaClass &&
+    student.failedSubjects === 0 &&
+    student.exempt !== true &&
+    !hasValidNumber(student.gpa)
+  ) {
+    missing.push('GPA');
+  }
+
+  if (missing.length > 0) {
+    return `${label} (${missing.join(' ও ')} বাকি)`;
+  }
+  return label;
+}
+
+/**
+ * Pure shared ranking & categorization function used by both compileResults and DataEntryView.
+ * Final order: মেধাতালিকা, ১ম, ২য়, বিশেষ (normal), বিশেষ (exempt), অনুত্তীর্ণ.
+ */
+export function rankAndClassifyStudents(
+  students: Student[],
+  settings: RankingSettings = {}
+): Student[] {
+  const isGpaClass = settings.isGpaClass === true;
+  const specConsSortMode = settings.specConsSortMode || 'marks';
+  const targetSection = settings.targetSection;
+
   const merit: Student[] = [];
   const cons1st: Student[] = [];
   const cons2nd: Student[] = [];
-  const specCons: Student[] = [];
+  const specConsNormal: Student[] = [];
+  const specConsExempt: Student[] = [];
   const notPassed: Student[] = [];
 
-  for (const s of validStudents) {
-    if ((s.totalMarks || 0) < minimumMarks) {
-      notPassed.push(s);
-    } else if (s.failedSubjects === 0) {
-      merit.push(s);
-    } else if (s.failedSubjects === 1) {
-      cons1st.push(s);
-    } else if (s.failedSubjects === 2) {
-      cons2nd.push(s);
-    } else if (s.failedSubjects !== undefined && s.failedSubjects >= 3) {
-      specCons.push(s);
+  for (const s of students) {
+    if (targetSection && s.section !== targetSection) continue;
+    if (s.excluded === true) continue;
+    const cls = classifyStudent(s, settings);
+    if (cls.isIncomplete || !cls.banglaCategory) continue;
+
+    switch (cls.category) {
+      case 'merit':
+        merit.push(s);
+        break;
+      case 'first_consideration':
+        cons1st.push(s);
+        break;
+      case 'second_consideration':
+        cons2nd.push(s);
+        break;
+      case 'special_consideration':
+        if (cls.isExempt) {
+          specConsExempt.push(s);
+        } else {
+          specConsNormal.push(s);
+        }
+        break;
+      case 'not_passed':
+        notPassed.push(s);
+        break;
     }
   }
 
-  // Sort MERIT:
-  // For Class 9 & 10: students with 0 failed subjects are ranked against GPA first, then total numbers
+  const sortByMarksDesc = (a: Student, b: Student): number => {
+    const marksDiff = (b.totalMarks ?? 0) - (a.totalMarks ?? 0);
+    if (marksDiff !== 0) return marksDiff;
+    return compareByRollAndSection(a, b);
+  };
+
   if (isGpaClass) {
     merit.sort((a, b) => {
-      const gpaA = a.gpa ?? 0;
-      const gpaB = b.gpa ?? 0;
+      const gpaA = getRoundedGpaHundredths(a.gpa);
+      const gpaB = getRoundedGpaHundredths(b.gpa);
       if (gpaB !== gpaA) {
         return gpaB - gpaA;
       }
-      const marksDiff = (b.totalMarks || 0) - (a.totalMarks || 0);
-      if (marksDiff !== 0) return marksDiff;
-      return a.roll - b.roll;
+      return sortByMarksDesc(a, b);
     });
   } else {
-    // For Class 6, 7 & 8: rank purely by Total Marks descending
-    merit.sort((a, b) => (b.totalMarks || 0) - (a.totalMarks || 0));
+    merit.sort(sortByMarksDesc);
   }
 
-  // Sort others by Marks desc
-  const sortByMarks = (a: Student, b: Student) => (b.totalMarks || 0) - (a.totalMarks || 0);
-  
-  cons1st.sort(sortByMarks);
-  cons2nd.sort(sortByMarks);
-  notPassed.sort(sortByMarks);
+  cons1st.sort(sortByMarksDesc);
+  cons2nd.sort(sortByMarksDesc);
+  notPassed.sort(sortByMarksDesc);
 
-  // Apply Special Consideration Sort Mode
   if (specConsSortMode === 'failed_then_marks') {
-    specCons.sort((a, b) => {
-      const aFailed = a.failedSubjects || 0;
-      const bFailed = b.failedSubjects || 0;
+    specConsNormal.sort((a, b) => {
+      const aFailed = a.failedSubjects ?? 0;
+      const bFailed = b.failedSubjects ?? 0;
       if (aFailed !== bFailed) {
-        return aFailed - bFailed; // Ascending: lower failed count is better
+        return aFailed - bFailed;
       }
-      return (b.totalMarks || 0) - (a.totalMarks || 0); // Then descending marks
+      return sortByMarksDesc(a, b);
     });
   } else {
-    specCons.sort(sortByMarks);
+    specConsNormal.sort(sortByMarksDesc);
   }
 
-  // Assign categories and combine
-  const assignCat = (arr: Student[], cat: string) => {
-    return arr.map(s => ({ ...s, category: cat }));
-  };
+  // Exempt students: sorted by total marks (highest first), then tie-break (roll asc, section ক first)
+  specConsExempt.sort(sortByMarksDesc);
+
+  const assignCat = (arr: Student[], cat: string) =>
+    arr.map((s) => ({ ...s, category: cat }));
 
   const compiledList = [
     ...assignCat(merit, CAT_MERIT),
     ...assignCat(cons1st, CAT_1ST_CONS),
     ...assignCat(cons2nd, CAT_2ND_CONS),
-    ...assignCat(specCons, CAT_SPEC_CONS),
+    ...assignCat(specConsNormal, CAT_SPEC_CONS),
+    ...assignCat(specConsExempt, CAT_SPEC_CONS),
     ...assignCat(notPassed, CAT_NOT_PASSED),
   ];
 
-  // Assign new rolls
   compiledList.forEach((s, index) => {
     s.newRoll = index + 1;
   });
 
+  return compiledList;
+}
+
+export async function compileResults(
+  minimumMarks: number = 0,
+  specConsSortMode: 'marks' | 'failed_then_marks' = 'marks',
+  targetSection?: string,
+  isGpaClass: boolean = false,
+  maxFailedSubjects: number | null = null
+) {
+  const allStudents = await db.students.toArray();
+  const settings: RankingSettings = {
+    minMarks: minimumMarks,
+    maxFailedSubjects,
+    specConsSortMode,
+    targetSection,
+    isGpaClass,
+  };
+
+  const compiledList = rankAndClassifyStudents(allStudents, settings);
+  const compiledIds = new Set(
+    compiledList.map((s) => s.id).filter((id): id is number => id !== undefined)
+  );
+
   // Update DB in a transaction
   await db.transaction('rw', db.students, async () => {
-    // Only update the compiled ones, leaving others alone or we update all.
-    // We update all valid students with their new info.
     for (const s of compiledList) {
       if (s.id) {
         await db.students.update(s.id, {
           newRoll: s.newRoll,
-          category: s.category
+          category: s.category,
+        });
+      }
+    }
+
+    // Clear stale newRoll/category on incomplete or out-of-scope students in active scope
+    for (const row of allStudents) {
+      if (targetSection && row.section !== targetSection) continue;
+      if (
+        row.id &&
+        !compiledIds.has(row.id) &&
+        (row.newRoll !== undefined || row.category !== undefined)
+      ) {
+        await db.students.update(row.id, {
+          newRoll: undefined,
+          category: undefined,
         });
       }
     }

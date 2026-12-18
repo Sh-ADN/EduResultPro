@@ -46,9 +46,14 @@
         "createdAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp 24 hours after creation/regeneration when code expires"
         }
       },
-      "required": ["code", "workspaceId", "creatorUid", "openSection", "isFull", "createdAt"]
+      "required": ["code", "workspaceId", "creatorUid", "openSection", "isFull", "createdAt", "expiresAt"]
     },
     "Workspace": {
       "title": "Workspace",
@@ -84,12 +89,15 @@
           "type": "object",
           "properties": {
             "minMarks": { "type": "number" },
+            "maxFailedSubjects": { "type": ["integer", "null"] },
             "specConsSortMode": { "type": "string", "enum": ["marks", "failed_then_marks"] },
             "examType": { "type": "string" },
+            "examYear": { "type": "string" },
             "className": { "type": "string" },
             "sectionName": { "type": "string" },
             "teacher1": { "type": "string" },
             "teacher2": { "type": "string" },
+            "updatedBy": { "type": "string" },
             "updatedAt": { "type": "string" }
           }
         },
@@ -115,17 +123,18 @@
       "properties": {
         "roll": { "type": "integer" },
         "section": { "type": "string", "enum": ["A", "B"] },
-        "name": { "type": "string" },
+        "name": { "type": "string", "maxLength": 120 },
         "totalMarks": { "type": ["integer", "null"] },
         "failedSubjects": { "type": ["integer", "null"] },
         "gpa": { "type": ["number", "null"] },
+        "excluded": { "type": "boolean" },
+        "exempt": { "type": "boolean" },
         "updatedBy": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
       "required": [
         "roll",
         "section",
-        "name",
         "totalMarks",
         "failedSubjects",
         "updatedBy",

@@ -16,8 +16,10 @@ import {
   PlusCircle,
   AlertCircle,
   UploadCloud,
+  Trash2,
 } from 'lucide-react';
 import { clsx } from 'clsx';
+import { ClearPhoneDataModal } from './DataSafetyControls';
 import {
   useSyncState,
   setSyncModalOpen,
@@ -25,14 +27,20 @@ import {
   signOutTeacher,
   createWorkspace,
   inspectPairCode,
-  joinWorkspaceByCode,
+  prepareJoinWorkspace,
+  finalizePendingJoin,
+  cancelPendingJoin,
   regenerateWorkspacePairCode,
   unpairFromWorkspace,
   clearSyncError,
+  clearSyncNotice,
+  extractSyncErrorMessage,
+  type PendingJoinSession,
   type SectionType,
 } from '../services/syncService';
 import { countNonEmptyStudentsInSection } from '../db';
-import { getBengaliSection } from '../utils/bengali';
+import { downloadBackupJson } from '../utils/backup';
+import { getBengaliSection, toBengaliNum } from '../utils/bengali';
 
 export default function SyncPairingModal() {
   const sync = useSyncState();
@@ -55,12 +63,19 @@ export default function SyncPairingModal() {
   } | null>(null);
   const [uploadOnJoin, setUploadOnJoin] = useState<boolean>(true);
   const [confirmReplaceOnJoin, setConfirmReplaceOnJoin] = useState<boolean>(false);
+  const [pendingUntickedSession, setPendingUntickedSession] =
+    useState<PendingJoinSession | null>(null);
+  const [pendingConflictSession, setPendingConflictSession] =
+    useState<PendingJoinSession | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
 
   const [busy, setBusy] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const [confirmUnpair, setConfirmUnpair] = useState<boolean>(false);
   const [confirmRegenerate, setConfirmRegenerate] = useState<boolean>(false);
+  const [isClearPhoneModalOpen, setIsClearPhoneModalOpen] = useState<boolean>(false);
+  const [clearPhoneBackupFileName, setClearPhoneBackupFileName] = useState<string | null>(null);
+  const [clearPhoneBackupError, setClearPhoneBackupError] = useState<string | null>(null);
 
   // Count non-empty local records for both selectedSection and the OTHER section whenever selectedSection changes or modal opens
   useEffect(() => {
@@ -88,9 +103,14 @@ export default function SyncPairingModal() {
     if (!sync.isModalOpen) {
       setConfirmUnpair(false);
       setConfirmRegenerate(false);
+      setIsClearPhoneModalOpen(false);
+      setClearPhoneBackupFileName(null);
+      setClearPhoneBackupError(null);
       setInspectedJoinInfo(null);
       setConfirmReplaceOnCreate(false);
       setConfirmReplaceOnJoin(false);
+      setPendingUntickedSession(null);
+      setPendingConflictSession(null);
       setLocalError(null);
     }
   }, [sync.isModalOpen]);
@@ -100,10 +120,31 @@ export default function SyncPairingModal() {
   const isPaired = Boolean(sync.workspace && sync.mySection);
   const otherCreateSection: SectionType = selectedSection === 'A' ? 'B' : 'A';
   const bannerError = localError || sync.errorMessage;
+  const activePendingSession = pendingUntickedSession || pendingConflictSession;
 
   const dismissErrorBanner = () => {
     setLocalError(null);
     clearSyncError();
+  };
+
+  const handleCloseModal = async () => {
+    if (busy) return;
+    if (activePendingSession) {
+      setBusy(true);
+      try {
+        await cancelPendingJoin(activePendingSession);
+      } catch (err) {
+        setLocalError(
+          extractSyncErrorMessage(err, 'জয়েন বাতিল করার সময় সমস্যা হয়েছে।')
+        );
+        setBusy(false);
+        return;
+      }
+      setPendingUntickedSession(null);
+      setPendingConflictSession(null);
+      setBusy(false);
+    }
+    setSyncModalOpen(false);
   };
 
   const handleGoogleSignIn = async () => {
@@ -111,8 +152,8 @@ export default function SyncPairingModal() {
     setLocalError(null);
     try {
       await signInWithGoogle();
-    } catch {
-      // Error is stored in sync.errorMessage
+    } catch (err) {
+      setLocalError(extractSyncErrorMessage(err, 'Google সাইন-ইন ব্যর্থ হয়েছে।'));
     } finally {
       setBusy(false);
     }
@@ -124,8 +165,8 @@ export default function SyncPairingModal() {
     setLocalError(null);
     try {
       await createWorkspace(selectedSection, uploadOnCreate && localCountForCreate > 0);
-    } catch {
-      // Error is stored in sync.errorMessage
+    } catch (err) {
+      setLocalError(extractSyncErrorMessage(err, 'ওয়ার্কস্পেস তৈরি করা যায়নি।'));
     } finally {
       setBusy(false);
     }
@@ -152,10 +193,12 @@ export default function SyncPairingModal() {
       });
       setUploadOnJoin(localCount > 0);
       setConfirmReplaceOnJoin(false);
-    } catch (err: any) {
+      setPendingUntickedSession(null);
+      setPendingConflictSession(null);
+    } catch (err) {
       setInspectedJoinInfo(null);
       setConfirmReplaceOnJoin(false);
-      setLocalError(err?.message || 'Invalid pair code.');
+      setLocalError(extractSyncErrorMessage(err, 'অবৈধ পেয়ার কোড।'));
     } finally {
       setBusy(false);
     }
@@ -167,36 +210,117 @@ export default function SyncPairingModal() {
     setBusy(true);
     setLocalError(null);
     try {
-      await joinWorkspaceByCode(
+      const result = await prepareJoinWorkspace(
         inspectedJoinInfo.code,
         uploadOnJoin && inspectedJoinInfo.localCount > 0
       );
+
+      if (result.status === 'needs_unticked_confirm') {
+        setPendingUntickedSession(result.session);
+      } else if (result.status === 'needs_conflict_resolution') {
+        setPendingConflictSession(result.session);
+      } else {
+        setInspectedJoinInfo(null);
+        setConfirmReplaceOnJoin(false);
+        setPendingUntickedSession(null);
+        setPendingConflictSession(null);
+        setJoinCodeInput('');
+      }
+    } catch (err) {
+      setLocalError(extractSyncErrorMessage(err, 'ওয়ার্কস্পেসে জয়েন করা যায়নি।'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmUntickedReplace = async () => {
+    if (!pendingUntickedSession) return;
+    setBusy(true);
+    setLocalError(null);
+    try {
+      // Automatic backup MUST download first before replacing local records
+      await downloadBackupJson();
+      await finalizePendingJoin(pendingUntickedSession, 'replace_local_with_cloud');
+      setPendingUntickedSession(null);
       setInspectedJoinInfo(null);
       setConfirmReplaceOnJoin(false);
       setJoinCodeInput('');
-    } catch {
-      // Error is stored in sync.errorMessage
+    } catch (err) {
+      setLocalError(
+        extractSyncErrorMessage(err, 'ব্যাকআপ ডাউনলোড বা ক্লাউড ডাটা প্রতিস্থাপন করা যায়নি।')
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResolveConflictChoice = async (choice: 'keep_local' | 'keep_cloud') => {
+    if (!pendingConflictSession) return;
+    setBusy(true);
+    setLocalError(null);
+    try {
+      await finalizePendingJoin(pendingConflictSession, choice);
+      setPendingConflictSession(null);
+      setInspectedJoinInfo(null);
+      setConfirmReplaceOnJoin(false);
+      setJoinCodeInput('');
+    } catch (err) {
+      setLocalError(
+        extractSyncErrorMessage(err, 'তথ্য সমন্বয় করে জয়েন সম্পন্ন করা যায়নি।')
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelPendingSession = async () => {
+    const session = pendingUntickedSession || pendingConflictSession;
+    if (!session) return;
+    setBusy(true);
+    setLocalError(null);
+    try {
+      await cancelPendingJoin(session);
+      setPendingUntickedSession(null);
+      setPendingConflictSession(null);
+    } catch (err) {
+      setLocalError(extractSyncErrorMessage(err, 'জয়েন বাতিল করা যায়নি।'));
     } finally {
       setBusy(false);
     }
   };
 
   const handleCopyCode = async () => {
-    if (!sync.workspace?.pairCode) return;
+    const code = sync.workspace?.pairCode;
+    if (!code) return;
     try {
-      await navigator.clipboard.writeText(sync.workspace.pairCode);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(code);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = code;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (!ok) throw new Error('Clipboard copy failed');
+      }
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      // Fallback if clipboard API is restricted
+      setLocalError('কোড স্বয়ংক্রিয়ভাবে কপি করা যায়নি। অনুগ্রহ করে কোডটি দেখে লিখে নিন।');
     }
   };
 
   const handleRegenerateCode = async () => {
     setBusy(true);
+    setLocalError(null);
     try {
       await regenerateWorkspacePairCode();
       setConfirmRegenerate(false);
+    } catch (err) {
+      setLocalError(extractSyncErrorMessage(err, 'নতুন পেয়ার কোড তৈরি করা যায়নি।'));
     } finally {
       setBusy(false);
     }
@@ -204,9 +328,12 @@ export default function SyncPairingModal() {
 
   const handleUnpair = async () => {
     setBusy(true);
+    setLocalError(null);
     try {
       await unpairFromWorkspace();
       setConfirmUnpair(false);
+    } catch (err) {
+      setLocalError(extractSyncErrorMessage(err, 'ওয়ার্কস্পেস থেকে আনপেয়ার করা যায়নি।'));
     } finally {
       setBusy(false);
     }
@@ -214,17 +341,39 @@ export default function SyncPairingModal() {
 
   const handleSignOut = async () => {
     setBusy(true);
+    setLocalError(null);
     try {
       await signOutTeacher();
       setConfirmUnpair(false);
+    } catch (err) {
+      setLocalError(extractSyncErrorMessage(err, 'সাইন আউট করা যায়নি।'));
     } finally {
       setBusy(false);
     }
   };
 
+  const handleOpenClearPhone = async () => {
+    setClearPhoneBackupFileName(null);
+    setClearPhoneBackupError(null);
+    setIsClearPhoneModalOpen(true);
+    try {
+      const { fileName } = await downloadBackupJson();
+      setClearPhoneBackupFileName(fileName);
+    } catch (err) {
+      setClearPhoneBackupError(
+        err instanceof Error ? err.message : 'স্বয়ংক্রিয় ব্যাকআপ ডাউনলোড ব্যর্থ হয়েছে।'
+      );
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-fadeIn">
-      <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-xl border border-gray-200 dark:border-gray-700 w-full max-w-lg overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="sync-modal-title"
+        className="bg-white dark:bg-gray-800 rounded-2xl shadow-xl border border-gray-200 dark:border-gray-700 w-full max-w-lg overflow-hidden"
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-800/80">
           <div className="flex items-center gap-2.5">
@@ -232,19 +381,20 @@ export default function SyncPairingModal() {
               <Users size={20} />
             </div>
             <div>
-              <h3 className="text-base font-bold text-gray-900 dark:text-white">
-                Two-Teacher Section Sync
+              <h3 id="sync-modal-title" className="text-base font-bold text-gray-900 dark:text-white">
+                দুই শিক্ষকের শাখা সিঙ্ক
               </h3>
-              <p className="text-xs text-gray-500 dark:text-gray-400">
-                Real-time Section A (ক) &amp; Section B (খ) collaboration
+              <p className="text-xs text-gray-600 dark:text-gray-300">
+                রিয়েল-টাইমে ক ও খ শাখার নম্বর সমন্বয়
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={() => setSyncModalOpen(false)}
-            className="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 dark:hover:text-gray-200 dark:hover:bg-gray-700 transition-colors cursor-pointer"
-            aria-label="Close modal"
+            disabled={busy}
+            onClick={handleCloseModal}
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-gray-600 hover:text-gray-900 hover:bg-gray-100 dark:text-gray-300 dark:hover:text-white dark:hover:bg-gray-700 transition-colors cursor-pointer disabled:opacity-50"
+            aria-label="বন্ধ করুন"
           >
             <X size={20} />
           </button>
@@ -254,15 +404,48 @@ export default function SyncPairingModal() {
         <div className="p-5 space-y-5 max-h-[82vh] overflow-y-auto">
           {/* Error Banner */}
           {bannerError && (
-            <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs flex items-start gap-2.5">
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs flex items-start gap-2.5"
+            >
               <AlertCircle size={16} className="shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
-              <div className="flex-1">{bannerError}</div>
+              <div className="flex-1 space-y-2">
+                <div>{bannerError}</div>
+                {!sync.user && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleGoogleSignIn}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white font-semibold text-xs transition-colors cursor-pointer"
+                  >
+                    <RefreshCw size={13} className={clsx(busy && 'animate-spin')} />
+                    <span>আবার চেষ্টা করুন</span>
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={dismissErrorBanner}
-                className="text-rose-500 hover:text-rose-700 font-bold"
+                aria-label="ত্রুটি বার্তা বন্ধ করুন"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-rose-700 hover:text-rose-900 hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-rose-900/50 font-bold cursor-pointer"
               >
-                ✕
+                <X size={16} />
+              </button>
+            </div>
+          )}
+
+          {/* Sync Notice Banner (e.g. newer cloud records kept on reconnect) */}
+          {sync.syncNotice && (
+            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-950 dark:text-amber-200 text-xs flex items-start gap-2.5">
+              <AlertCircle size={16} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div className="flex-1 font-medium">{sync.syncNotice}</div>
+              <button
+                type="button"
+                onClick={clearSyncNotice}
+                aria-label="বিজ্ঞপ্তি বন্ধ করুন"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 font-bold cursor-pointer"
+              >
+                <X size={16} />
               </button>
             </div>
           )}
@@ -273,10 +456,10 @@ export default function SyncPairingModal() {
               <div className="flex items-center justify-between font-semibold">
                 <span className="flex items-center gap-1.5">
                   <RefreshCw size={14} className="animate-spin" />
-                  Uploading section marks...
+                  শাখার নম্বর আপলোড হচ্ছে...
                 </span>
                 <span>
-                  {sync.uploadProgress.uploaded} / {sync.uploadProgress.total}
+                  {toBengaliNum(sync.uploadProgress.uploaded)} / {toBengaliNum(sync.uploadProgress.total)}
                 </span>
               </div>
               <div className="w-full h-2 bg-blue-200/70 dark:bg-blue-900 rounded-full overflow-hidden">
@@ -300,18 +483,17 @@ export default function SyncPairingModal() {
               <div className="p-4 rounded-xl bg-blue-50/60 dark:bg-slate-900/60 border border-blue-100 dark:border-slate-700 space-y-2.5 text-xs sm:text-sm text-gray-700 dark:text-gray-300">
                 <p className="font-semibold text-gray-900 dark:text-white flex items-center gap-1.5">
                   <ShieldCheck size={17} className="text-blue-600 dark:text-blue-400" />
-                  How Two-Teacher Pairing Works:
+                  দুই শিক্ষকের পেয়ারিং যেভাবে কাজ করে:
                 </p>
-                <ul className="list-disc list-inside space-y-1 text-xs text-gray-600 dark:text-gray-400">
+                <ul className="list-disc list-inside space-y-1 text-xs text-gray-700 dark:text-gray-300">
                   <li>
-                    One teacher takes <strong>Section A (ক শাখা)</strong> and the other takes{' '}
-                    <strong>Section B (খ শাখা)</strong>.
+                    একজন শিক্ষক <strong>ক শাখা</strong> এবং অপরজন <strong>খ শাখার</strong> দায়িত্ব নেবেন।
                   </li>
                   <li>
-                    Each phone edits only its own section while seeing both sections update live.
+                    প্রতিটি ফোন কেবল নিজের শাখার নম্বর এন্ট্রি করতে পারবে, তবে উভয় শাখার তথ্য রিয়েল-টাইমে দেখা যাবে।
                   </li>
                   <li>
-                    Works offline — marks entered without internet sync automatically when back online.
+                    অফলাইনেও কাজ করে — ইন্টারনেট ফিরে এলে সংরক্ষিত নম্বর স্বয়ংক্রিয়ভাবে সিঙ্ক হয়ে যাবে।
                   </li>
                 </ul>
               </div>
@@ -320,9 +502,9 @@ export default function SyncPairingModal() {
                 type="button"
                 disabled={busy}
                 onClick={handleGoogleSignIn}
-                className="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2.5 shadow-sm transition-colors cursor-pointer"
+                className="w-full min-h-[44px] py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2.5 shadow-sm transition-colors cursor-pointer"
               >
-                <svg className="w-4 h-4 bg-white rounded-full p-0.5" viewBox="0 0 24 24">
+                <svg className="w-4 h-4 bg-white rounded-full p-0.5" viewBox="0 0 24 24" aria-hidden="true">
                   <path
                     fill="#4285F4"
                     d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
@@ -340,8 +522,12 @@ export default function SyncPairingModal() {
                     d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
                   />
                 </svg>
-                <span>{busy ? 'Signing in...' : 'Sign in with Google'}</span>
+                <span>{busy ? 'সাইন-ইন হচ্ছে...' : 'Google দিয়ে সাইন-ইন করুন'}</span>
               </button>
+
+              <p className="text-xs text-center text-gray-600 dark:text-gray-300 leading-relaxed">
+                ইনস্টল করা অ্যাপে সাইন-ইন না হলে Chrome ব্রাউজারে খুলুন
+              </p>
             </div>
           )}
 
@@ -349,24 +535,36 @@ export default function SyncPairingModal() {
           {sync.user && !isPaired && (
             <div className="space-y-4">
               {/* Signed-in Account Bar */}
-              <div className="flex items-center justify-between p-3 rounded-xl bg-gray-50 dark:bg-gray-900/60 border border-gray-200 dark:border-gray-700">
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-gray-50 dark:bg-gray-900/60 border border-gray-200 dark:border-gray-700">
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-gray-900 dark:text-white truncate">
                     {sync.user.displayName}
                   </p>
-                  <p className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                  <p className="text-xs text-gray-600 dark:text-gray-300 truncate">
                     {sync.user.email}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleSignOut}
-                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-gray-600 hover:text-rose-600 hover:bg-gray-200/60 dark:text-gray-300 dark:hover:bg-gray-800 transition-colors cursor-pointer"
-                >
-                  <LogOut size={14} />
-                  <span>Sign Out</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleOpenClearPhone}
+                    className="flex items-center gap-1 min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-bold text-red-700 hover:text-red-800 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/40 border border-red-200 dark:border-red-800 transition-colors cursor-pointer"
+                    title="এই ফোন থেকে সব ডেটা মুছুন"
+                  >
+                    <Trash2 size={13} />
+                    <span>এই ফোন থেকে সব ডেটা মুছুন</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleSignOut}
+                    className="flex items-center gap-1 min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-medium text-gray-700 hover:text-rose-700 hover:bg-gray-200/60 dark:text-gray-200 dark:hover:bg-gray-800 transition-colors cursor-pointer"
+                  >
+                    <LogOut size={14} />
+                    <span>সাইন আউট</span>
+                  </button>
+                </div>
               </div>
 
               {/* Create vs Join Switcher */}
@@ -378,14 +576,14 @@ export default function SyncPairingModal() {
                     dismissErrorBanner();
                   }}
                   className={clsx(
-                    'flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer',
+                    'flex items-center justify-center gap-1.5 min-h-[40px] py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer',
                     mode === 'create'
                       ? 'bg-white dark:bg-gray-800 text-blue-600 dark:text-blue-400 shadow-xs'
-                      : 'text-gray-600 dark:text-gray-400 hover:text-gray-900'
+                      : 'text-gray-700 dark:text-gray-300 hover:text-gray-900'
                   )}
                 >
                   <PlusCircle size={15} />
-                  <span>Create Workspace</span>
+                  <span>ওয়ার্কস্পেস তৈরি করুন</span>
                 </button>
                 <button
                   type="button"
@@ -394,24 +592,31 @@ export default function SyncPairingModal() {
                     dismissErrorBanner();
                   }}
                   className={clsx(
-                    'flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer',
+                    'flex items-center justify-center gap-1.5 min-h-[40px] py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer',
                     mode === 'join'
                       ? 'bg-white dark:bg-gray-800 text-blue-600 dark:text-blue-400 shadow-xs'
-                      : 'text-gray-600 dark:text-gray-400 hover:text-gray-900'
+                      : 'text-gray-700 dark:text-gray-300 hover:text-gray-900'
                   )}
                 >
                   <KeyRound size={15} />
-                  <span>Join with Code</span>
+                  <span>কোড দিয়ে যোগ দিন</span>
                 </button>
               </div>
 
               {mode === 'create' ? (
                 <div className="space-y-4 pt-1">
                   <div>
-                    <label className="block text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-2">
-                      1. Select Your Assigned Section
-                    </label>
-                    <div className="grid grid-cols-2 gap-3">
+                    <span
+                      id="sync-select-section-label"
+                      className="block text-xs font-bold tracking-wide text-gray-700 dark:text-gray-300 mb-2"
+                    >
+                      ১. আপনার নির্ধারিত শাখা নির্বাচন করুন
+                    </span>
+                    <div
+                      role="group"
+                      aria-labelledby="sync-select-section-label"
+                      className="grid grid-cols-2 gap-3"
+                    >
                       {(['A', 'B'] as SectionType[]).map((sec) => {
                         const active = selectedSection === sec;
                         return (
@@ -420,17 +625,17 @@ export default function SyncPairingModal() {
                             type="button"
                             onClick={() => setSelectedSection(sec)}
                             className={clsx(
-                              'p-3.5 rounded-xl border text-left transition-all cursor-pointer',
+                              'min-h-[44px] p-3.5 rounded-xl border text-left transition-all cursor-pointer',
                               active
                                 ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/50 text-blue-900 dark:text-blue-200 ring-2 ring-blue-500/20'
                                 : 'border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600'
                             )}
                           >
                             <div className="font-bold text-sm">
-                              Section {sec} ({getBengaliSection(sec)} শাখা)
+                              {getBengaliSection(sec)} শাখা
                             </div>
-                            <div className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
-                              Partner gets Section {sec === 'A' ? 'B (খ)' : 'A (ক)'}
+                            <div className="text-xs text-gray-600 dark:text-gray-300 mt-0.5">
+                              সহকর্মী পাবেন {sec === 'A' ? 'খ' : 'ক'} শাখা
                             </div>
                           </button>
                         );
@@ -440,21 +645,25 @@ export default function SyncPairingModal() {
 
                   {/* Offer to upload existing local marks for selectedSection */}
                   {localCountForCreate > 0 && (
-                    <label className="flex items-start gap-2.5 p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 cursor-pointer">
+                    <label
+                      htmlFor="upload-on-create-checkbox"
+                      className="flex items-start gap-2.5 p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 cursor-pointer"
+                    >
                       <input
+                        id="upload-on-create-checkbox"
                         type="checkbox"
                         checked={uploadOnCreate}
                         onChange={(e) => setUploadOnCreate(e.target.checked)}
-                        className="mt-0.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                        className="mt-0.5 w-5 h-5 shrink-0 rounded accent-blue-600 cursor-pointer focus:ring-2 focus:ring-blue-500"
                       />
                       <div className="text-xs">
                         <span className="font-semibold text-gray-900 dark:text-white flex items-center gap-1">
                           <UploadCloud size={14} className="text-amber-600 dark:text-amber-400" />
-                          Upload my {localCountForCreate} existing student record
-                          {localCountForCreate > 1 ? 's' : ''} in Section {selectedSection}
+                          {getBengaliSection(selectedSection)} শাখায় এই ফোনে থাকা{' '}
+                          {toBengaliNum(localCountForCreate)} জন শিক্ষার্থীর তথ্য আপলোড করুন
                         </span>
-                        <p className="text-gray-500 dark:text-gray-400 mt-0.5">
-                          Only students with entered marks, failed subjects, or names will be uploaded.
+                        <p className="text-gray-600 dark:text-gray-300 mt-0.5">
+                          শুধুমাত্র যেসব শিক্ষার্থীর নম্বর, ফেইল বিষয় বা অবস্থা দেওয়া আছে তা আপলোড হবে।
                         </p>
                       </div>
                     </label>
@@ -466,7 +675,7 @@ export default function SyncPairingModal() {
                       'p-3.5 rounded-xl border text-xs space-y-2.5',
                       otherSectionCountForCreate > 0
                         ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200'
-                        : 'bg-gray-50 dark:bg-gray-900/50 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400'
+                        : 'bg-gray-50 dark:bg-gray-900/50 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300'
                     )}
                   >
                     <div className="flex items-start gap-2.5">
@@ -476,31 +685,34 @@ export default function SyncPairingModal() {
                           'shrink-0 mt-0.5',
                           otherSectionCountForCreate > 0
                             ? 'text-amber-600 dark:text-amber-400'
-                            : 'text-gray-400'
+                            : 'text-gray-600 dark:text-gray-300'
                         )}
                       />
                       <div>
                         <span className="font-semibold">
-                          Other Section (Section {otherCreateSection} /{' '}
-                          {getBengaliSection(otherCreateSection)} শাখা):{' '}
-                          {otherSectionCountForCreate} student record
-                          {otherSectionCountForCreate === 1 ? '' : 's'} on this phone.
+                          অন্য শাখা ({getBengaliSection(otherCreateSection)} শাখা): এই ফোনে{' '}
+                          {toBengaliNum(otherSectionCountForCreate)} জন শিক্ষার্থীর তথ্য রয়েছে।
                         </span>{' '}
-                        Local marks in Section {otherCreateSection} will be replaced by the cloud
-                        copy when pairing.
+                        পেয়ার করার সময় {getBengaliSection(otherCreateSection)} শাখার স্থানীয় নম্বর
+                        ক্লাউডের তথ্যে প্রতিস্থাপিত হবে।
                       </div>
                     </div>
 
                     {otherSectionCountForCreate > 0 && (
-                      <label className="pt-2.5 border-t border-amber-200/80 dark:border-amber-800/80 flex items-start gap-2 cursor-pointer select-none">
+                      <label
+                        htmlFor="confirm-replace-on-create"
+                        className="pt-2.5 border-t border-amber-200/80 dark:border-amber-800/80 flex items-start gap-2 cursor-pointer select-none"
+                      >
                         <input
+                          id="confirm-replace-on-create"
                           type="checkbox"
                           checked={confirmReplaceOnCreate}
                           onChange={(e) => setConfirmReplaceOnCreate(e.target.checked)}
-                          className="mt-0.5 rounded border-amber-400 text-blue-600 focus:ring-blue-500"
+                          className="mt-0.5 w-5 h-5 shrink-0 rounded accent-blue-600 cursor-pointer focus:ring-2 focus:ring-blue-500"
                         />
                         <span className="font-semibold text-amber-950 dark:text-amber-100">
-                          I understand my local Section {otherCreateSection} marks on this phone will be replaced
+                          আমি বুঝেছি যে এই ফোনে থাকা {getBengaliSection(otherCreateSection)} শাখার
+                          স্থানীয় তথ্য প্রতিস্থাপিত হবে
                         </span>
                       </label>
                     )}
@@ -510,12 +722,12 @@ export default function SyncPairingModal() {
                     type="button"
                     disabled={busy || (otherSectionCountForCreate > 0 && !confirmReplaceOnCreate)}
                     onClick={handleCreateWorkspace}
-                    className="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
+                    className="w-full min-h-[44px] py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
                   >
                     <span>
                       {busy
-                        ? 'Creating Workspace...'
-                        : `Create Workspace as Section ${selectedSection} Teacher`}
+                        ? 'ওয়ার্কস্পেস তৈরি হচ্ছে...'
+                        : `${getBengaliSection(selectedSection)} শাখার শিক্ষক হিসেবে ওয়ার্কস্পেস তৈরি করুন`}
                     </span>
                     <ArrowRight size={16} />
                   </button>
@@ -523,11 +735,15 @@ export default function SyncPairingModal() {
               ) : (
                 <div className="space-y-4 pt-1">
                   <form onSubmit={handleInspectCode} className="space-y-3">
-                    <label className="block text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
-                      Enter Partner&apos;s 6-Character Pair Code
+                    <label
+                      htmlFor="pair-code-input"
+                      className="block text-xs font-bold tracking-wide text-gray-700 dark:text-gray-300"
+                    >
+                      সহকর্মীর ৬-অক্ষরের পেয়ার কোড লিখুন
                     </label>
                     <div className="flex gap-2">
                       <input
+                        id="pair-code-input"
                         type="text"
                         maxLength={6}
                         value={joinCodeInput}
@@ -541,62 +757,63 @@ export default function SyncPairingModal() {
                           setConfirmReplaceOnJoin(false);
                           dismissErrorBanner();
                         }}
-                        placeholder="e.g. K7M4P9"
-                        className="flex-1 px-4 py-2.5 rounded-xl border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-center font-mono text-lg font-bold tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        placeholder="যেমন: K7M4P9"
+                        className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-center font-mono text-lg font-bold tracking-widest uppercase placeholder:text-gray-600 dark:placeholder:text-gray-400 focus:ring-2 focus:ring-blue-500"
                       />
                       {!inspectedJoinInfo && (
                         <button
                           type="submit"
                           disabled={busy || joinCodeInput.trim().length !== 6}
-                          className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold text-sm transition-colors cursor-pointer"
+                          className="min-h-[44px] px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold text-sm transition-colors cursor-pointer"
                         >
-                          {busy ? 'Checking...' : 'Continue'}
+                          {busy ? 'যাচাই হচ্ছে...' : 'এগিয়ে যান'}
                         </button>
                       )}
                     </div>
                   </form>
 
-                  {inspectedJoinInfo && (
+                  {inspectedJoinInfo && !pendingUntickedSession && !pendingConflictSession && (
                     <div className="p-4 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 space-y-3">
                       <div className="text-xs sm:text-sm text-gray-800 dark:text-gray-200">
                         {inspectedJoinInfo.alreadyMember ? (
                           <p>
-                            You are already a member of this workspace assigned to{' '}
+                            আপনি ইতিমধ্যেই এই ওয়ার্কস্পেসে{' '}
                             <strong className="text-blue-700 dark:text-blue-300">
-                              Section {inspectedJoinInfo.assignedSection} (
-                              {getBengaliSection(inspectedJoinInfo.assignedSection)} শাখা)
-                            </strong>
-                            .
+                              {getBengaliSection(inspectedJoinInfo.assignedSection)} শাখার
+                            </strong>{' '}
+                            শিক্ষক হিসেবে যুক্ত আছেন।
                           </p>
                         ) : (
                           <p>
-                            Code verified! You will join as the{' '}
+                            কোড যাচাই হয়েছে! আপনি{' '}
                             <strong className="text-blue-700 dark:text-blue-300">
-                              Section {inspectedJoinInfo.assignedSection} (
-                              {getBengaliSection(inspectedJoinInfo.assignedSection)} শাখা)
+                              {getBengaliSection(inspectedJoinInfo.assignedSection)} শাখার
                             </strong>{' '}
-                            teacher.
+                            শিক্ষক হিসেবে যোগ দেবেন।
                           </p>
                         )}
                       </div>
 
                       {inspectedJoinInfo.localCount > 0 && (
-                        <label className="flex items-start gap-2.5 p-3 rounded-lg bg-white/90 dark:bg-gray-900/80 border border-blue-200 dark:border-blue-800/80 cursor-pointer">
+                        <label
+                          htmlFor="upload-on-join-checkbox"
+                          className="flex items-start gap-2.5 p-3 rounded-lg bg-white/90 dark:bg-gray-900/80 border border-blue-200 dark:border-blue-800/80 cursor-pointer"
+                        >
                           <input
+                            id="upload-on-join-checkbox"
                             type="checkbox"
                             checked={uploadOnJoin}
                             onChange={(e) => setUploadOnJoin(e.target.checked)}
-                            className="mt-0.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                            className="mt-0.5 w-5 h-5 shrink-0 rounded accent-blue-600 cursor-pointer focus:ring-2 focus:ring-blue-500"
                           />
                           <div className="text-xs">
                             <span className="font-semibold text-gray-900 dark:text-white">
-                              Upload my {inspectedJoinInfo.localCount} existing student record
-                              {inspectedJoinInfo.localCount > 1 ? 's' : ''} in Section{' '}
-                              {inspectedJoinInfo.assignedSection}
+                              {getBengaliSection(inspectedJoinInfo.assignedSection)} শাখায় এই ফোনে থাকা{' '}
+                              {toBengaliNum(inspectedJoinInfo.localCount)} জন শিক্ষার্থীর তথ্য আপলোড করুন
                             </span>
-                            <p className="text-gray-500 dark:text-gray-400 mt-0.5">
-                              Only non-empty records in Section {inspectedJoinInfo.assignedSection}{' '}
-                              will be uploaded.
+                            <p className="text-gray-600 dark:text-gray-300 mt-0.5">
+                              শুধুমাত্র {getBengaliSection(inspectedJoinInfo.assignedSection)} শাখার পূরণকৃত
+                              রেকর্ডগুলো আপলোড হবে।
                             </p>
                           </div>
                         </label>
@@ -612,7 +829,7 @@ export default function SyncPairingModal() {
                               'p-3 rounded-lg border text-xs space-y-2.5',
                               inspectedJoinInfo.otherSectionCount > 0
                                 ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200'
-                                : 'bg-white/80 dark:bg-gray-900/60 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400'
+                                : 'bg-white/80 dark:bg-gray-900/60 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300'
                             )}
                           >
                             <div className="flex items-start gap-2">
@@ -622,32 +839,35 @@ export default function SyncPairingModal() {
                                   'shrink-0 mt-0.5',
                                   inspectedJoinInfo.otherSectionCount > 0
                                     ? 'text-amber-600 dark:text-amber-400'
-                                    : 'text-gray-400'
+                                    : 'text-gray-600 dark:text-gray-300'
                                 )}
                               />
                               <div>
                                 <span className="font-semibold">
-                                  Other Section (Section {otherJoinSec} /{' '}
-                                  {getBengaliSection(otherJoinSec)} শাখা):{' '}
-                                  {inspectedJoinInfo.otherSectionCount} student record
-                                  {inspectedJoinInfo.otherSectionCount === 1 ? '' : 's'} on this
-                                  phone.
+                                  অন্য শাখা ({getBengaliSection(otherJoinSec)} শাখা): এই ফোনে{' '}
+                                  {toBengaliNum(inspectedJoinInfo.otherSectionCount)} জন শিক্ষার্থীর তথ্য
+                                  রয়েছে।
                                 </span>{' '}
-                                Local marks in Section {otherJoinSec} will be replaced by the cloud
-                                copy when joining.
+                                যোগ দিলে {getBengaliSection(otherJoinSec)} শাখার স্থানীয় নম্বর ক্লাউডের তথ্যে
+                                প্রতিস্থাপিত হবে।
                               </div>
                             </div>
 
                             {inspectedJoinInfo.otherSectionCount > 0 && (
-                              <label className="pt-2.5 border-t border-amber-200/80 dark:border-amber-700/80 flex items-start gap-2 cursor-pointer select-none">
+                              <label
+                                htmlFor="confirm-replace-on-join"
+                                className="pt-2.5 border-t border-amber-200/80 dark:border-amber-700/80 flex items-start gap-2 cursor-pointer select-none"
+                              >
                                 <input
+                                  id="confirm-replace-on-join"
                                   type="checkbox"
                                   checked={confirmReplaceOnJoin}
                                   onChange={(e) => setConfirmReplaceOnJoin(e.target.checked)}
-                                  className="mt-0.5 rounded border-amber-400 text-emerald-600 focus:ring-emerald-500"
+                                  className="mt-0.5 w-5 h-5 shrink-0 rounded accent-emerald-600 cursor-pointer focus:ring-2 focus:ring-emerald-500"
                                 />
                                 <span className="font-semibold text-amber-950 dark:text-amber-100">
-                                  I understand my local Section {otherJoinSec} marks on this phone will be replaced
+                                  আমি বুঝেছি যে এই ফোনে থাকা {getBengaliSection(otherJoinSec)} শাখার স্থানীয়
+                                  তথ্য প্রতিস্থাপিত হবে
                                 </span>
                               </label>
                             )}
@@ -662,15 +882,129 @@ export default function SyncPairingModal() {
                           (inspectedJoinInfo.otherSectionCount > 0 && !confirmReplaceOnJoin)
                         }
                         onClick={handleConfirmJoin}
-                        className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
+                        className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
                       >
                         <span>
                           {busy
-                            ? 'Joining & Syncing...'
-                            : `Join as Section ${inspectedJoinInfo.assignedSection} Teacher`}
+                            ? 'ক্লাউড তথ্য যাচাই হচ্ছে...'
+                            : `${getBengaliSection(inspectedJoinInfo.assignedSection)} শাখার শিক্ষক হিসেবে যোগ দিন`}
                         </span>
                         <ArrowRight size={16} />
                       </button>
+                    </div>
+                  )}
+
+                  {/* Unticked Checkbox Warning Dialog (when both local and cloud have data) */}
+                  {pendingUntickedSession && (
+                    <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/60 border-2 border-amber-400 dark:border-amber-600 space-y-3">
+                      <div className="flex items-start gap-2.5">
+                        <AlertCircle
+                          size={18}
+                          className="shrink-0 mt-0.5 text-amber-700 dark:text-amber-400"
+                        />
+                        <div className="space-y-1 text-xs sm:text-sm">
+                          <h4 className="font-bold text-amber-950 dark:text-amber-100">
+                            এই ফোনের এন্ট্রি ক্লাউডের কপি দিয়ে বদলে যাবে
+                          </h4>
+                          <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                            {getBengaliSection(pendingUntickedSession.assignedSection)} শাখা-এ এই ফোনে{' '}
+                            <strong>{toBengaliNum(pendingUntickedSession.localNonEmptyCount)}</strong> জন
+                            এবং ক্লাউডে{' '}
+                            <strong>{toBengaliNum(pendingUntickedSession.cloudNonEmptyCount)}</strong> জন
+                            শিক্ষার্থীর তথ্য আছে। আপনি আপলোড চেকবক্স আনটিক করেছেন—তাই নিশ্চিত করলে প্রথমে
+                            স্বয়ংক্রিয়ভাবে একটি ব্যাকআপ ফাইল ডাউনলোড হবে এবং এরপর ক্লাউডের কপি দিয়ে
+                            ফোনের তথ্য প্রতিস্থাপন করা হবে।
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleConfirmUntickedReplace}
+                          className="flex-1 min-h-[40px] py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-semibold text-xs sm:text-sm transition-colors cursor-pointer"
+                        >
+                          {busy ? 'ব্যাকআপ ও সিঙ্ক হচ্ছে...' : 'ব্যাকআপ নিয়ে ক্লাউডের কপি রাখুন'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleCancelPendingSession}
+                          className="min-h-[40px] px-4 py-2.5 rounded-xl bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-gray-800 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 font-semibold text-xs sm:text-sm transition-colors cursor-pointer"
+                        >
+                          বাতিল
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Conflict Resolution Dialog (when Upload is ticked & differing rolls exist) */}
+                  {pendingConflictSession && (
+                    <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/60 border-2 border-amber-400 dark:border-amber-600 space-y-3">
+                      <div className="flex items-start gap-2.5">
+                        <AlertCircle
+                          size={18}
+                          className="shrink-0 mt-0.5 text-amber-700 dark:text-amber-400"
+                        />
+                        <div className="space-y-1">
+                          <h4 className="text-sm sm:text-base font-bold text-amber-950 dark:text-amber-100">
+                            {toBengaliNum(pendingConflictSession.differingRolls.length)} টি রোলে তথ্য আলাদা
+                          </h4>
+                          <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                            {getBengaliSection(pendingConflictSession.assignedSection)} শাখা-এ এই ফোন ও
+                            ক্লাউডের তথ্যে অমিল রয়েছে। কোন দিকের তথ্য রাখতে চান?
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* List of first 10 differing rolls */}
+                      <div className="p-2.5 rounded-lg bg-white/90 dark:bg-gray-900/80 border border-amber-200 dark:border-amber-800 space-y-1.5">
+                        <div className="text-xs font-bold text-gray-700 dark:text-gray-300">
+                          অমিল থাকা রোলসমূহ
+                          {pendingConflictSession.differingRolls.length > 10
+                            ? ` (প্রথম ১০টি, মোট ${toBengaliNum(pendingConflictSession.differingRolls.length)}টি)`
+                            : ''}
+                          :
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {pendingConflictSession.differingRolls.slice(0, 10).map((roll) => (
+                            <span
+                              key={roll}
+                              className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/70 text-amber-950 dark:text-amber-100 border border-amber-300 dark:border-amber-700 text-xs font-bold"
+                            >
+                              রোল {toBengaliNum(roll)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleResolveConflictChoice('keep_local')}
+                          className="min-h-[40px] py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold text-xs transition-colors cursor-pointer"
+                        >
+                          এই ফোনেরটা রাখুন
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleResolveConflictChoice('keep_cloud')}
+                          className="min-h-[40px] py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold text-xs transition-colors cursor-pointer"
+                        >
+                          ক্লাউডেরটা রাখুন
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleCancelPendingSession}
+                          className="min-h-[40px] py-2.5 px-3 rounded-xl bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-gray-800 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 font-semibold text-xs transition-colors cursor-pointer"
+                        >
+                          বাতিল
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -683,19 +1017,19 @@ export default function SyncPairingModal() {
             <div className="space-y-4">
               {/* Partner Left Banner */}
               {sync.partnerLeft && (
-                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs flex items-center justify-between gap-3">
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2 font-semibold">
                     <AlertCircle size={16} className="text-amber-600 dark:text-amber-400 shrink-0" />
-                    <span>Partner left. Tap Regenerate Code</span>
+                    <span>সহকর্মী বিচ্ছিন্ন হয়েছেন। নতুন কোড তৈরি করুন</span>
                   </div>
                   <button
                     type="button"
                     disabled={busy}
                     onClick={handleRegenerateCode}
-                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-semibold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                    className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-semibold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
                   >
                     <RefreshCw size={13} className={clsx(busy && 'animate-spin')} />
-                    <span>Regenerate Code</span>
+                    <span>নতুন কোড তৈরি</span>
                   </button>
                 </div>
               )}
@@ -703,18 +1037,18 @@ export default function SyncPairingModal() {
               {/* Pair Code Card */}
               <div className="p-4 rounded-2xl bg-gradient-to-br from-blue-50 to-indigo-50/70 dark:from-slate-900 dark:to-indigo-950/40 border border-blue-200/80 dark:border-indigo-800/60 flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div>
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-300">
-                    Workspace Pair Code
+                  <span className="text-xs font-bold tracking-wide text-blue-700 dark:text-blue-300">
+                    ওয়ার্কস্পেস পেয়ার কোড
                   </span>
                   <div className="font-mono text-2xl font-extrabold tracking-widest text-gray-900 dark:text-white mt-0.5">
                     {sync.workspace.pairCode}
                   </div>
-                  <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                  <p className="text-xs text-gray-600 dark:text-gray-300">
                     {sync.partnerMember
-                      ? 'Both teachers are paired (2/2 members)'
+                      ? 'উভয় শিক্ষক যুক্ত আছেন (২/২ জন)'
                       : sync.partnerLeft
-                      ? 'Partner left. Tap Regenerate Code to invite a new partner.'
-                      : 'Share this 6-character code with the other section teacher'}
+                      ? 'সহকর্মী বিচ্ছিন্ন হয়েছেন। নতুন সহকর্মী আমন্ত্রণ জানাতে নতুন কোড তৈরি করুন।'
+                      : 'অন্য শাখার শিক্ষকের সাথে এই ৬-অক্ষরের কোডটি শেয়ার করুন'}
                   </p>
                 </div>
 
@@ -722,17 +1056,17 @@ export default function SyncPairingModal() {
                   <button
                     type="button"
                     onClick={handleCopyCode}
-                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-xs font-semibold text-gray-800 dark:text-gray-200 hover:bg-gray-50 transition-colors cursor-pointer shadow-2xs"
+                    className="flex items-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-xs font-semibold text-gray-800 dark:text-gray-200 hover:bg-gray-50 transition-colors cursor-pointer shadow-2xs"
                   >
                     {copied ? (
                       <>
                         <Check size={14} className="text-emerald-600" />
-                        <span>Copied</span>
+                        <span>কপি হয়েছে</span>
                       </>
                     ) : (
                       <>
                         <Copy size={14} />
-                        <span>Copy Code</span>
+                        <span>কোড কপি করুন</span>
                       </>
                     )}
                   </button>
@@ -742,8 +1076,9 @@ export default function SyncPairingModal() {
                       type="button"
                       disabled={busy}
                       onClick={() => setConfirmRegenerate(true)}
-                      className="p-2 rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:text-blue-600 transition-colors cursor-pointer"
-                      title="Regenerate Code"
+                      aria-label="নতুন পেয়ার কোড তৈরি করুন"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:text-blue-600 transition-colors cursor-pointer"
+                      title="নতুন কোড তৈরি করুন"
                     >
                       <RefreshCw size={15} />
                     </button>
@@ -752,9 +1087,9 @@ export default function SyncPairingModal() {
                       type="button"
                       disabled={busy}
                       onClick={handleRegenerateCode}
-                      className="px-2.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition-colors cursor-pointer"
+                      className="min-h-[40px] px-3 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition-colors cursor-pointer"
                     >
-                      Confirm New Code
+                      নিশ্চিত নতুন কোড
                     </button>
                   )}
                 </div>
@@ -764,7 +1099,9 @@ export default function SyncPairingModal() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {(['A', 'B'] as SectionType[]).map((sec) => {
                   const member =
-                    sec === 'A' ? sync.workspace!.sectionA : sync.workspace!.sectionB;
+                    sec === 'A'
+                      ? (sync.workspace?.sectionA ?? null)
+                      : (sync.workspace?.sectionB ?? null);
                   const isMe = sync.mySection === sec;
                   return (
                     <div
@@ -776,13 +1113,13 @@ export default function SyncPairingModal() {
                           : 'border-gray-200 dark:border-gray-700 bg-gray-50/60 dark:bg-gray-900/40'
                       )}
                     >
-                      <div className="flex items-center justify-between mb-1.5">
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
                         <span className="text-xs font-bold text-gray-900 dark:text-white">
-                          Section {sec} ({getBengaliSection(sec)} শাখা)
+                          {getBengaliSection(sec)} শাখা
                         </span>
                         <span
                           className={clsx(
-                            'text-[10px] font-bold px-2 py-0.5 rounded-full',
+                            'text-xs font-bold px-2 py-0.5 rounded-full',
                             isMe
                               ? 'bg-blue-600 text-white'
                               : member
@@ -790,7 +1127,7 @@ export default function SyncPairingModal() {
                               : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
                           )}
                         >
-                          {isMe ? 'You (Editable)' : member ? 'Partner (View Only)' : 'Open Slot'}
+                          {isMe ? 'আপনি (সম্পাদনাযোগ্য)' : member ? 'সহকর্মী (শুধুমাত্র দেখুন)' : 'খালি পদ'}
                         </span>
                       </div>
                       {member ? (
@@ -798,15 +1135,15 @@ export default function SyncPairingModal() {
                           <p className="text-sm font-semibold text-gray-900 dark:text-white truncate">
                             {member.displayName}
                           </p>
-                          <p className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                          <p className="text-xs text-gray-600 dark:text-gray-300 truncate">
                             {member.email}
                           </p>
                         </div>
                       ) : (
-                        <p className="text-xs text-amber-700 dark:text-amber-400 italic py-1">
+                        <p className="text-xs text-amber-800 dark:text-amber-300 italic py-1">
                           {sync.partnerLeft
-                            ? 'Partner left. Tap Regenerate Code'
-                            : 'Waiting for partner teacher to join with code...'}
+                            ? 'সহকর্মী বিচ্ছিন্ন হয়েছেন। নতুন কোড তৈরি করুন'
+                            : 'সহকর্মী কোড দিয়ে যোগ দেওয়ার অপেক্ষায়...'}
                         </p>
                       )}
                     </div>
@@ -821,7 +1158,7 @@ export default function SyncPairingModal() {
                     <>
                       <CheckCircle2 size={16} className="text-emerald-600 dark:text-emerald-400" />
                       <span className="font-medium text-gray-800 dark:text-gray-200">
-                        All changes synced with cloud
+                        সব পরিবর্তন ক্লাউডে সিঙ্ক হয়েছে
                       </span>
                     </>
                   )}
@@ -832,7 +1169,7 @@ export default function SyncPairingModal() {
                         className="text-blue-600 dark:text-blue-400 animate-spin"
                       />
                       <span className="font-medium text-gray-800 dark:text-gray-200">
-                        Syncing changes ({sync.pendingCount} pending)...
+                        পরিবর্তন সিঙ্ক হচ্ছে ({toBengaliNum(sync.pendingCount)}টি বাকি)...
                       </span>
                     </>
                   )}
@@ -840,15 +1177,15 @@ export default function SyncPairingModal() {
                     <>
                       <CloudOff size={16} className="text-amber-600 dark:text-amber-400" />
                       <span className="font-medium text-amber-800 dark:text-amber-300">
-                        Offline mode — marks saved locally &amp; will auto-sync when online
+                        অফলাইন মোড — তথ্য ফোনে সংরক্ষিত হচ্ছে ও অনলাইনে এলে স্বয়ংক্রিয়ভাবে সিঙ্ক হবে
                       </span>
                     </>
                   )}
                   {sync.status === 'connecting' && (
                     <>
-                      <Cloud size={16} className="text-blue-500 animate-pulse" />
+                      <Cloud size={16} className="text-blue-600 dark:text-blue-400 animate-pulse" />
                       <span className="font-medium text-gray-700 dark:text-gray-300">
-                        Connecting to workspace...
+                        ওয়ার্কস্পেসে সংযুক্ত হচ্ছে...
                       </span>
                     </>
                   )}
@@ -862,47 +1199,72 @@ export default function SyncPairingModal() {
                     type="button"
                     disabled={busy}
                     onClick={() => setConfirmUnpair(true)}
-                    className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-200 dark:border-rose-800/80 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold transition-colors cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl border border-rose-200 dark:border-rose-800/80 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold transition-colors cursor-pointer"
                   >
                     <Unlink size={14} />
-                    <span>Unpair from Workspace</span>
+                    <span>ওয়ার্কস্পেস থেকে আলাদা হোন</span>
                   </button>
                 ) : (
-                  <div className="flex items-center gap-2 bg-rose-50 dark:bg-rose-950/40 p-2 rounded-xl border border-rose-200 dark:border-rose-800 flex-1">
-                    <span className="text-[11px] text-rose-800 dark:text-rose-200 flex-1">
-                      Unpair? Both sections&apos; synced marks will remain saved on this phone.
+                  <div className="flex flex-wrap items-center gap-2 bg-rose-50 dark:bg-rose-950/40 p-2.5 rounded-xl border border-rose-200 dark:border-rose-800 flex-1">
+                    <span className="text-xs text-rose-800 dark:text-rose-200 flex-1">
+                      আলাদা হবেন? উভয় শাখার সিঙ্ক করা নম্বর এই ফোনে সংরক্ষিত থাকবে।
                     </span>
                     <button
                       type="button"
                       disabled={busy}
                       onClick={handleUnpair}
-                      className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 cursor-pointer"
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 cursor-pointer"
                     >
-                      Yes, Unpair
+                      হ্যাঁ, আলাদা হোন
                     </button>
                     <button
                       type="button"
                       onClick={() => setConfirmUnpair(false)}
-                      className="px-2 py-1 rounded-lg text-xs text-gray-600 dark:text-gray-300"
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 cursor-pointer"
                     >
-                      Cancel
+                      বাতিল
                     </button>
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleSignOut}
-                  className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  <LogOut size={14} />
-                  <span>Sign Out ({sync.user.displayName.split(' ')[0]})</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto shrink-0">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleOpenClearPhone}
+                    className="flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-bold transition-colors cursor-pointer"
+                    title="এই ফোন থেকে সব ডেটা মুছুন"
+                  >
+                    <Trash2 size={13} />
+                    <span>এই ফোন থেকে সব ডেটা মুছুন</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleSignOut}
+                    className="flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <LogOut size={14} />
+                    <span>সাইন আউট ({sync.user.displayName.split(' ')[0]})</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
         </div>
+
+        {/* Clear All Phone Data Modal */}
+        <ClearPhoneDataModal
+          isOpen={isClearPhoneModalOpen}
+          onClose={() => setIsClearPhoneModalOpen(false)}
+          onCompleted={() => {
+            setIsClearPhoneModalOpen(false);
+            setSyncModalOpen(false);
+          }}
+          autoBackupFileName={clearPhoneBackupFileName}
+          autoBackupError={clearPhoneBackupError}
+        />
       </div>
     </div>
   );

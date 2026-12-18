@@ -9,6 +9,14 @@ interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
 }
 
+interface NavigatorWithStandalone extends Navigator {
+  standalone?: boolean;
+}
+
+interface WindowWithMSStream extends Window {
+  MSStream?: unknown;
+}
+
 const DISMISS_STORAGE_KEY = 'eduresult_pwa_banner_dismissed_v1';
 
 // Keep deferredPrompt at module scope so it survives component re-mounts
@@ -31,7 +39,7 @@ if (typeof window !== 'undefined') {
 function detectStandalone(): boolean {
   if (typeof window === 'undefined') return false;
   const isStandaloneMedia = window.matchMedia('(display-mode: standalone)').matches;
-  const isIOSStandalone = (window.navigator as any).standalone === true;
+  const isIOSStandalone = (window.navigator as NavigatorWithStandalone).standalone === true;
   return isStandaloneMedia || isIOSStandalone;
 }
 
@@ -42,7 +50,7 @@ function detectIOS(): boolean {
   const isIPad =
     /ipad/.test(ua) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  return (isIPhoneIPod || isIPad) && !(window as any).MSStream;
+  return (isIPhoneIPod || isIPad) && !(window as WindowWithMSStream).MSStream;
 }
 
 export function usePWAInstall() {
@@ -72,7 +80,9 @@ export function usePWAInstall() {
 
     const mediaQuery = window.matchMedia('(display-mode: standalone)');
     const handleMediaChange = (e: MediaQueryListEvent) => {
-      setIsStandalone(e.matches || (window.navigator as any).standalone === true);
+      setIsStandalone(
+        e.matches || (window.navigator as NavigatorWithStandalone).standalone === true
+      );
     };
     mediaQuery.addEventListener('change', handleMediaChange);
 

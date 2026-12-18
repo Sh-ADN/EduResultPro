@@ -11,20 +11,100 @@ body {
   color: #0f172a;
 }
 
+@layer base {
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [role="button"]:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+}
+
 @media print {
+  @page {
+    size: A4 portrait;
+    margin: 13mm;
+  }
+
+  html,
   body {
-    background-color: white !important;
-    color: black !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    font-family: 'Noto Sans Bengali', sans-serif !important;
     print-color-adjust: exact;
     -webkit-print-color-adjust: exact;
   }
-  
-  @page {
-    margin: 1cm;
-    size: A4 portrait;
+
+  #root,
+  #root > div,
+  main {
+    background: #ffffff !important;
+    min-height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
 
-  .print\:hidden {
+  body > *:not(#root),
+  nav,
+  .print\:hidden,
+  [role="dialog"],
+  [role="status"],
+  [role="alert"] {
     display: none !important;
+  }
+
+  #printable-area {
+    display: block !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-family: 'Noto Sans Bengali', sans-serif !important;
+  }
+
+  #printable-area *,
+  #printable-area input {
+    font-family: 'Noto Sans Bengali', sans-serif !important;
+    color: #000000 !important;
+  }
+
+  #printable-area [data-table-student-input="true"] {
+    border: none !important;
+    outline: none !important;
+    box-shadow: none !important;
+    background: transparent !important;
+  }
+
+  #printable-area table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    page-break-inside: auto;
+  }
+
+  #printable-area thead {
+    display: table-header-group;
+  }
+
+  #printable-area tr,
+  #printable-area th,
+  #printable-area td {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #printable-area p,
+  #printable-area > div:last-child {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
   }
 }

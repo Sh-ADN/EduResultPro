@@ -17,6 +17,38 @@ export function toBengaliNum(num: number | string | undefined | null): string {
   return strNum.replace(/\d/g, (d) => englishToBengaliMap[d]);
 }
 
+export function getDefaultExamYear(): string {
+  return toBengaliNum(new Date().getFullYear());
+}
+
+export const DEFAULT_COMBINED_SECTION_NAME = '(ক+খ)';
+
+export function sanitizeSharedSectionName(raw?: string | null): string {
+  if (typeof raw !== 'string') return DEFAULT_COMBINED_SECTION_NAME;
+  const trimmed = raw.trim();
+  if (
+    trimmed === '' ||
+    trimmed === "শাখা 'ক'" ||
+    trimmed === "শাখা 'খ'" ||
+    trimmed === 'শাখা ক' ||
+    trimmed === 'শাখা খ'
+  ) {
+    return DEFAULT_COMBINED_SECTION_NAME;
+  }
+  return raw;
+}
+
+export function getPrintedSectionLabel(
+  className: string,
+  class10Section: 'A' | 'B',
+  sharedSectionName?: string | null
+): string {
+  if (className === '১০ম') {
+    return class10Section === 'B' ? "শাখা 'খ'" : "শাখা 'ক'";
+  }
+  return sanitizeSharedSectionName(sharedSectionName);
+}
+
 const sectionMap: Record<string, string> = {
   'A': 'ক',
   'B': 'খ',

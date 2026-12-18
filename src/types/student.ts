@@ -1,12 +1,6 @@
-import type { Student } from '../db';
+import type { StudentCategoryKey } from '../utils/engine';
 
-export type ConsiderationCategory =
-  | 'all'
-  | 'merit'
-  | 'first_consideration'
-  | 'second_consideration'
-  | 'special_consideration'
-  | 'pending';
+export type ConsiderationCategory = 'all' | StudentCategoryKey;
 
 export interface CategoryInfo {
   id: ConsiderationCategory;
@@ -14,22 +8,6 @@ export interface CategoryInfo {
   banglaTitle: string;
   subtitle: string;
   shortLabel: string;
-}
-
-export function getStudentCategory(student: Pick<Student, 'totalMarks' | 'failedSubjects'>): ConsiderationCategory {
-  if (student.totalMarks === undefined || student.failedSubjects === undefined) {
-    return 'pending';
-  }
-  if (student.failedSubjects === 0) {
-    return 'merit';
-  }
-  if (student.failedSubjects === 1) {
-    return 'first_consideration';
-  }
-  if (student.failedSubjects === 2) {
-    return 'second_consideration';
-  }
-  return 'special_consideration';
 }
 
 export const CATEGORY_DEFINITIONS: Record<ConsiderationCategory, CategoryInfo> = {
@@ -65,8 +43,15 @@ export const CATEGORY_DEFINITIONS: Record<ConsiderationCategory, CategoryInfo> =
     id: 'special_consideration',
     title: 'বিশেষ বিবেচনা',
     banglaTitle: 'বিশেষ বিবেচনা',
-    subtitle: '≥ 3 Failed Subjects',
+    subtitle: '≥ 3 Failed / বিশেষ ছাড়',
     shortLabel: 'বিশেষ বিবেচনা',
+  },
+  not_passed: {
+    id: 'not_passed',
+    title: 'অনুত্তীর্ণ',
+    banglaTitle: 'অনুত্তীর্ণ',
+    subtitle: 'Below Min. Marks / Max Fail',
+    shortLabel: 'অনুত্তীর্ণ',
   },
   pending: {
     id: 'pending',

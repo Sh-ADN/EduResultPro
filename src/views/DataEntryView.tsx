@@ -1,25 +1,57 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, resetDatabase, resetSectionDatabase, type Student } from '../db';
+import {
+  db,
+  hasAnyStudentMarks,
+  isStudentRecordNonEmpty,
+  type Student,
+} from '../db';
 import StudentRow from '../components/StudentRow';
 import CategoryStatsStickyBar from '../components/CategoryStatsStickyBar';
+import { DataSafetyButtons, ResetConfirmationModal } from '../components/DataSafetyControls';
+import ContextChangeGuardModal, {
+  type PendingContextChange,
+} from '../components/ContextChangeGuardModal';
+import SnapshotsModal from '../components/SnapshotsModal';
 import type { ConsiderationCategory } from '../types/student';
-import { getStudentCategory } from '../types/student';
 import {
-  RotateCcw,
+  classifyStudent,
+  parseMaxFailedSubjects,
+  rankAndClassifyStudents,
+} from '../utils/engine';
+import {
   Users,
   ArrowDownWideNarrow,
   ArrowUpDown,
   Lock,
   ArrowRight,
   GraduationCap,
+  ShieldAlert,
+  RefreshCw,
+  Loader2,
+  CheckCircle2,
+  X,
+  Camera,
+  Pencil,
+  Check,
 } from 'lucide-react';
-import { getBengaliSection } from '../utils/bengali';
+import {
+  DEFAULT_COMBINED_SECTION_NAME,
+  getBengaliSection,
+  getDefaultExamYear,
+  toBengaliNum,
+} from '../utils/bengali';
+import { downloadBackupJson } from '../utils/backup';
+import { buildSnapshotName } from '../utils/snapshots';
 import {
   useSyncState,
   clearMySectionInCloud,
   syncWorkspaceSettingsToCloud,
+  setSettingsFieldFocus,
+  extractSyncErrorMessage,
   type SectionType,
+  type WorkspaceSettings,
 } from '../services/syncService';
 
 const CLASSES = [
@@ -35,38 +67,234 @@ export default function DataEntryView() {
   const [className, setClassName] = useState<string>(() => {
     return localStorage.getItem('className') || '৬ষ্ঠ';
   });
+  const [examType, setExamType] = useState<string>(() => {
+    return localStorage.getItem('examType') ?? 'বার্ষিক পরীক্ষা';
+  });
+  const [examYear, setExamYear] = useState<string>(() => {
+    return localStorage.getItem('examYear') ?? getDefaultExamYear();
+  });
+  const [minMarks, setMinMarks] = useState<number>(() =>
+    Number(localStorage.getItem('minMarks') || 0)
+  );
+  const [maxFailedSubjects, setMaxFailedSubjects] = useState<number | null>(() =>
+    parseMaxFailedSubjects(localStorage.getItem('maxFailedSubjects'))
+  );
+  const [specConsSortMode, setSpecConsSortMode] = useState<'marks' | 'failed_then_marks'>(() =>
+    localStorage.getItem('specConsSortMode') === 'failed_then_marks'
+      ? 'failed_then_marks'
+      : 'marks'
+  );
+  const [isEditingExamMeta, setIsEditingExamMeta] = useState(false);
+  const [draftExamType, setDraftExamType] = useState(examType);
+  const [draftExamYear, setDraftExamYear] = useState(examYear);
+  const isEditingExamMetaRef = useRef(false);
+  const isExamTypeFocusedRef = useRef(false);
+  const isExamYearFocusedRef = useRef(false);
+  isEditingExamMetaRef.current = isEditingExamMeta;
+
+  useEffect(() => {
+    return () => {
+      setSettingsFieldFocus('examType', false);
+      setSettingsFieldFocus('examYear', false);
+    };
+  }, []);
+  const [pendingContextChange, setPendingContextChange] =
+    useState<PendingContextChange | null>(null);
+  const [isSnapshotsOpen, setIsSnapshotsOpen] = useState(false);
+
   const [selectedSection, setSelectedSection] = useState<string>('A');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<ConsiderationCategory>('all');
-  const [showResetConfirm, setShowResetConfirm] = useState(false);
-  const [isResetting, setIsResetting] = useState(false);
+  const [lastRollLimit, setLastRollLimit] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('entryLastRoll'));
+    if (Number.isInteger(saved) && saved >= 1 && saved <= 200) {
+      return saved;
+    }
+    return 60;
+  });
+  const [lastRollInput, setLastRollInput] = useState<string>(() => {
+    const saved = Number(localStorage.getItem('entryLastRoll'));
+    if (Number.isInteger(saved) && saved >= 1 && saved <= 200) {
+      return String(saved);
+    }
+    return '60';
+  });
+  const [isResetModalOpen, setIsResetModalOpen] = useState(false);
+  const [autoBackupFileName, setAutoBackupFileName] = useState<string | null>(null);
+  const [autoBackupError, setAutoBackupError] = useState<string | null>(null);
+  const [isRetryingCloudReset, setIsRetryingCloudReset] = useState(false);
+  const [cloudRetryError, setCloudRetryError] = useState<string | null>(null);
+  const [toastNotice, setToastNotice] = useState<{
+    type: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
 
   const isClass10 = className === '১০ম';
   const isGpaClass = className === '৯ম' || className === '১০ম';
+  const snapshotCount = useLiveQuery(() => db.snapshots.count(), []) ?? 0;
 
-  // Keep className synchronized with Results tab and remote workspace sync
+  useEffect(() => {
+    if (!toastNotice) return;
+    const timer = setTimeout(() => setToastNotice(null), 5000);
+    return () => clearTimeout(timer);
+  }, [toastNotice]);
+
+  // Keep className, examType, examYear synchronized with Results tab, workspace sync, snapshots, and backup restores
   useEffect(() => {
     const handleSettingsSync = (e: Event) => {
-      const custom = e as CustomEvent<any>;
-      if (custom.detail?.className && custom.detail.className !== className) {
-        setClassName(custom.detail.className);
+      const custom = e as CustomEvent<Partial<WorkspaceSettings> | undefined>;
+      const detail = custom.detail;
+      if (!detail) return;
+      if (detail.className) {
+        setClassName(detail.className);
+      }
+      if (typeof detail.examType === 'string') {
+        setExamType(detail.examType);
+        if (!isExamTypeFocusedRef.current && !isEditingExamMetaRef.current) {
+          setDraftExamType(detail.examType);
+        }
+      }
+      if (typeof detail.examYear === 'string') {
+        setExamYear(detail.examYear);
+        if (!isExamYearFocusedRef.current && !isEditingExamMetaRef.current) {
+          setDraftExamYear(detail.examYear);
+        }
+      }
+      if (detail.minMarks !== undefined) {
+        setMinMarks(Number(detail.minMarks ?? 0));
+      }
+      if (detail.maxFailedSubjects !== undefined) {
+        setMaxFailedSubjects(parseMaxFailedSubjects(detail.maxFailedSubjects));
+      }
+      if (detail.specConsSortMode !== undefined) {
+        setSpecConsSortMode(
+          detail.specConsSortMode === 'failed_then_marks'
+            ? 'failed_then_marks'
+            : 'marks'
+        );
       }
     };
+    const handleBackupRestored = () => {
+      const nextClass = localStorage.getItem('className') || '৬ষ্ঠ';
+      const nextExam = localStorage.getItem('examType') ?? 'বার্ষিক পরীক্ষা';
+      const nextYear = localStorage.getItem('examYear') ?? getDefaultExamYear();
+      setClassName(nextClass);
+      setExamType(nextExam);
+      setExamYear(nextYear);
+      setDraftExamType(nextExam);
+      setDraftExamYear(nextYear);
+      setMinMarks(Number(localStorage.getItem('minMarks') || 0));
+      setMaxFailedSubjects(parseMaxFailedSubjects(localStorage.getItem('maxFailedSubjects')));
+      setSpecConsSortMode(
+        localStorage.getItem('specConsSortMode') === 'failed_then_marks'
+          ? 'failed_then_marks'
+          : 'marks'
+      );
+    };
     window.addEventListener('eduresult-settings-synced', handleSettingsSync);
-    return () => window.removeEventListener('eduresult-settings-synced', handleSettingsSync);
-  }, [className]);
+    window.addEventListener('eduresult-backup-restored', handleBackupRestored);
+    return () => {
+      window.removeEventListener('eduresult-settings-synced', handleSettingsSync);
+      window.removeEventListener('eduresult-backup-restored', handleBackupRestored);
+    };
+  }, []);
 
-  const handleClassChange = (newClass: string) => {
-    setClassName(newClass);
-    localStorage.setItem('className', newClass);
+  const commitContextDirectly = (
+    nextClassName: string,
+    nextExamType: string,
+    nextExamYear: string
+  ) => {
+    const isClassChanged = nextClassName !== className;
+
+    setClassName(nextClassName);
+    setExamType(nextExamType);
+    setExamYear(nextExamYear);
+    setDraftExamType(nextExamType);
+    setDraftExamYear(nextExamYear);
+    localStorage.setItem('className', nextClassName);
+    localStorage.setItem('examType', nextExamType);
+    localStorage.setItem('examYear', nextExamYear);
+
+    if (isClassChanged) {
+      setMinMarks(0);
+      setMaxFailedSubjects(null);
+      setSpecConsSortMode('marks');
+      localStorage.setItem('minMarks', '0');
+      localStorage.removeItem('maxFailedSubjects');
+      localStorage.setItem('specConsSortMode', 'marks');
+      localStorage.setItem('sectionName', DEFAULT_COMBINED_SECTION_NAME);
+      localStorage.setItem('teacher1', '');
+      localStorage.setItem('teacher2', '');
+    }
+
+    const syncDetail = {
+      className: nextClassName,
+      examType: nextExamType,
+      examYear: nextExamYear,
+      ...(isClassChanged
+        ? {
+            minMarks: 0,
+            maxFailedSubjects: null,
+            specConsSortMode: 'marks' as const,
+            sectionName: DEFAULT_COMBINED_SECTION_NAME,
+            teacher1: '',
+            teacher2: '',
+          }
+        : {}),
+    };
+
     window.dispatchEvent(
       new CustomEvent('eduresult-settings-synced', {
-        detail: { className: newClass },
+        detail: syncDetail,
       })
     );
     if (sync.workspace) {
-      syncWorkspaceSettingsToCloud({ className: newClass });
+      syncWorkspaceSettingsToCloud(syncDetail);
     }
+  };
+
+  const requestContextChange = async (
+    nextClassName: string,
+    nextExamType: string,
+    nextExamYear: string
+  ) => {
+    if (
+      nextClassName === className &&
+      nextExamType === examType &&
+      nextExamYear === examYear
+    ) {
+      setIsEditingExamMeta(false);
+      return;
+    }
+
+    const activeScopeSection = sync.workspace && sync.mySection ? sync.mySection : null;
+    const marksExist = await hasAnyStudentMarks(activeScopeSection);
+    if (marksExist) {
+      setPendingContextChange({
+        currentClassName: className,
+        currentExamType: examType,
+        currentExamYear: examYear,
+        nextClassName,
+        nextExamType,
+        nextExamYear,
+      });
+      return;
+    }
+
+    commitContextDirectly(nextClassName, nextExamType, nextExamYear);
+    setIsEditingExamMeta(false);
+  };
+
+  const handleClassChange = (newClass: string) => {
+    requestContextChange(newClass, examType, examYear);
+  };
+
+  const handleApplyExamMeta = () => {
+    const cleanExam = draftExamType.trim() || 'বার্ষিক পরীক্ষা';
+    const cleanYear = draftExamYear.trim() || getDefaultExamYear();
+    setDraftExamType(cleanExam);
+    setDraftExamYear(cleanYear);
+    requestContextChange(className, cleanExam, cleanYear);
   };
 
   // Automatically switch to the teacher's assigned section when pairing becomes active
@@ -85,24 +313,80 @@ export default function DataEntryView() {
   const isPaired = Boolean(sync.workspace && sync.mySection);
   const isReadOnlyPartnerSection = isPaired && selectedSection !== sync.mySection;
 
-  // Load all students for the selected section reactively
+  // Load all students for the selected section reactively using compound index [section+roll]
   const sectionStudents = useLiveQuery(
     async () => {
       if (!selectedSection) return [];
-      return await db.students.where('section').equals(selectedSection).sortBy('roll');
+      return await db.students
+        .where('[section+roll]')
+        .between([selectedSection, Dexie.minKey], [selectedSection, Dexie.maxKey])
+        .toArray();
     },
     [selectedSection]
   );
+
+  const highestRollWithData = useMemo(() => {
+    if (!sectionStudents) return 0;
+    let maxRoll = 0;
+    for (const s of sectionStudents) {
+      if (isStudentRecordNonEmpty(s) && s.roll > maxRoll) {
+        maxRoll = s.roll;
+      }
+    }
+    return maxRoll;
+  }, [sectionStudents]);
+
+  const visibleMaxRoll = Math.min(200, Math.max(lastRollLimit, highestRollWithData));
+
+  const updateLastRollLimit = (nextRoll: number) => {
+    const clamped = Math.max(1, Math.min(200, Math.trunc(nextRoll)));
+    setLastRollLimit(clamped);
+    setLastRollInput(String(clamped));
+    localStorage.setItem('entryLastRoll', String(clamped));
+  };
+
+  const handleLastRollInputChange = (raw: string) => {
+    setLastRollInput(raw);
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (num >= 1 && num <= 200) {
+        setLastRollLimit(num);
+        localStorage.setItem('entryLastRoll', String(num));
+      }
+    }
+  };
+
+  const handleLastRollInputBlur = () => {
+    const trimmed = lastRollInput.trim();
+    if (/^\d+$/.test(trimmed)) {
+      updateLastRollLimit(Number(trimmed));
+    } else {
+      setLastRollInput(String(lastRollLimit));
+    }
+  };
+
+  const handleShowMoreRolls = () => {
+    updateLastRollLimit(Math.min(200, visibleMaxRoll + 20));
+  };
 
   // When switching sections: automatically reset active filter and search query to show all students
   const handleSectionChange = (newSection: string) => {
     setSelectedSection(newSection);
     setActiveFilter('all');
     setSearchQuery('');
-    setShowResetConfirm(false);
   };
 
-  // Feature 1: Memoized category statistics across the entire active section
+  const classificationSettings = useMemo(
+    () => ({
+      minMarks,
+      maxFailedSubjects,
+      isGpaClass,
+    }),
+    [minMarks, maxFailedSubjects, isGpaClass]
+  );
+
+  // Feature 1: Memoized category statistics across the entire active section using shared classifyStudent
   const categoryStats = useMemo(() => {
     if (!sectionStudents) {
       return {
@@ -111,6 +395,7 @@ export default function DataEntryView() {
         first_consideration: 0,
         second_consideration: 0,
         special_consideration: 0,
+        not_passed: 0,
         pending: 0,
       };
     }
@@ -119,15 +404,18 @@ export default function DataEntryView() {
     let first_consideration = 0;
     let second_consideration = 0;
     let special_consideration = 0;
+    let not_passed = 0;
     let pending = 0;
 
     for (const s of sectionStudents) {
-      const cat = getStudentCategory(s);
-      if (cat === 'merit') merit++;
-      else if (cat === 'first_consideration') first_consideration++;
-      else if (cat === 'second_consideration') second_consideration++;
-      else if (cat === 'special_consideration') special_consideration++;
-      else if (cat === 'pending') pending++;
+      if (s.excluded === true) continue;
+      const { category } = classifyStudent(s, classificationSettings);
+      if (category === 'merit') merit++;
+      else if (category === 'first_consideration') first_consideration++;
+      else if (category === 'second_consideration') second_consideration++;
+      else if (category === 'special_consideration') special_consideration++;
+      else if (category === 'not_passed') not_passed++;
+      else if (category === 'pending') pending++;
     }
 
     return {
@@ -136,135 +424,122 @@ export default function DataEntryView() {
       first_consideration,
       second_consideration,
       special_consideration,
+      not_passed,
       pending,
     };
-  }, [sectionStudents]);
+  }, [sectionStudents, classificationSettings]);
 
-  // Feature 2: Section-wide Serial Rank Map calculation
-  // For Class 9 & 10 (isGpaClass): Students with 0 failed subjects are ranked 1st by GPA descending,
-  // 2nd by Total Marks descending, 3rd by roll ascending.
-  // For Class 6, 7 & 8: Sorted purely by Total Marks descending, then roll ascending.
+  // Feature 2: Section-wide Serial Rank Map calculation using shared rankAndClassifyStudents
   const sectionRankMap = useMemo(() => {
     if (!sectionStudents) return new Map<number, number>();
 
-    const entered = sectionStudents.filter(
-      (s): s is Student & { totalMarks: number; failedSubjects: number } =>
-        s.totalMarks !== undefined &&
-        s.totalMarks !== null &&
-        !isNaN(s.totalMarks) &&
-        s.failedSubjects !== undefined &&
-        s.failedSubjects !== null
-    );
-
-    const sorted = [...entered].sort((a, b) => {
-      if (isGpaClass) {
-        const aFailed = a.failedSubjects > 0;
-        const bFailed = b.failedSubjects > 0;
-
-        // Passed all (0 failed) students rank above those with failed subjects
-        if (!aFailed && bFailed) return -1;
-        if (aFailed && !bFailed) return 1;
-
-        if (!aFailed && !bFailed) {
-          // Both passed all (0 failed): Rank by GPA descending, then total marks descending
-          const gpaA = a.gpa ?? 0;
-          const gpaB = b.gpa ?? 0;
-          const gpaDiff = gpaB - gpaA;
-          if (Math.abs(gpaDiff) > 0.0001) return gpaDiff;
-
-          const marksDiff = b.totalMarks - a.totalMarks;
-          if (marksDiff !== 0) return marksDiff;
-
-          return a.roll - b.roll;
-        }
-
-        // Both have failed subjects: fewer failed subjects first, then marks descending, then roll
-        if (a.failedSubjects !== b.failedSubjects) {
-          return a.failedSubjects - b.failedSubjects;
-        }
-        const marksDiff = b.totalMarks - a.totalMarks;
-        if (marksDiff !== 0) return marksDiff;
-        return a.roll - b.roll;
-      } else {
-        // Class 6, 7, 8: Purely totalMarks descending, roll ascending
-        const marksDiff = b.totalMarks - a.totalMarks;
-        if (marksDiff !== 0) return marksDiff;
-        return a.roll - b.roll;
-      }
+    const ranked = rankAndClassifyStudents(sectionStudents, {
+      ...classificationSettings,
+      specConsSortMode,
     });
 
     const rankMap = new Map<number, number>();
-    sorted.forEach((student, index) => {
-      rankMap.set(student.roll, index + 1);
+    ranked.forEach((student, index) => {
+      rankMap.set(student.roll, student.newRoll ?? index + 1);
     });
 
     return rankMap;
-  }, [sectionStudents, isGpaClass]);
+  }, [sectionStudents, classificationSettings, specConsSortMode]);
 
-  // Feature 2: Category-triggered marks-based sorting and filtering
+  // Feature 2: Category-triggered ranking-aligned sorting and filtering
   const displayedStudents = useMemo(() => {
     if (!sectionStudents) return [];
 
-    // 1. Filter by category
+    // 1. Cap rendered rolls to শেষ রোল (or highest roll with data) when not searching
     let list = sectionStudents;
-    if (activeFilter !== 'all') {
-      list = list.filter((s) => getStudentCategory(s) === activeFilter);
+    if (!searchQuery.trim()) {
+      list = list.filter((s) => s.roll <= visibleMaxRoll);
     }
 
-    // 2. Filter by search query
+    // 2. Filter by category using shared classifyStudent
+    if (activeFilter !== 'all') {
+      list = list.filter(
+        (s) => classifyStudent(s, classificationSettings).category === activeFilter
+      );
+    }
+
+    // 3. Filter by roll search query
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
-      list = list.filter((s) => {
-        const rollMatch = s.roll.toString().includes(q);
-        const nameMatch = s.name ? s.name.toLowerCase().includes(q) : false;
-        return rollMatch || nameMatch;
-      });
+      list = list.filter((s) => s.roll.toString().includes(q));
     }
 
-    // 3. Category-Triggered Sorting:
-    // Default (No Filter / "All"): Keep natural roster order (ordered by Roll ascending)
-    // When Any Consideration Filter is Active (Merit or 1st/2nd/Special Consideration):
-    // If merit filter is active and isGpaClass: sort by GPA descending, then marks, then roll
+    // 4. Category-Triggered Sorting:
+    // When Any Ranked Category Filter is Active, follow exact sectionRankMap order from engine.ts
     const isConsiderationFilterActive =
       activeFilter === 'merit' ||
       activeFilter === 'first_consideration' ||
       activeFilter === 'second_consideration' ||
-      activeFilter === 'special_consideration';
+      activeFilter === 'special_consideration' ||
+      activeFilter === 'not_passed';
 
     if (isConsiderationFilterActive) {
       return [...list].sort((a, b) => {
-        if (isGpaClass && activeFilter === 'merit') {
-          const gpaA = a.gpa ?? 0;
-          const gpaB = b.gpa ?? 0;
-          const gpaDiff = gpaB - gpaA;
-          if (Math.abs(gpaDiff) > 0.0001) return gpaDiff;
-        }
-        const marksA = a.totalMarks ?? -1;
-        const marksB = b.totalMarks ?? -1;
-        const marksDiff = marksB - marksA;
-        if (marksDiff !== 0) return marksDiff;
+        const rankA = sectionRankMap.get(a.roll) ?? Number.MAX_SAFE_INTEGER;
+        const rankB = sectionRankMap.get(b.roll) ?? Number.MAX_SAFE_INTEGER;
+        if (rankA !== rankB) return rankA - rankB;
         return a.roll - b.roll;
       });
     }
 
     // Default (No filter or Pending): Natural roster order by roll ascending
     return [...list].sort((a, b) => a.roll - b.roll);
-  }, [sectionStudents, activeFilter, searchQuery, isGpaClass]);
+  }, [
+    sectionStudents,
+    visibleMaxRoll,
+    activeFilter,
+    searchQuery,
+    classificationSettings,
+    sectionRankMap,
+  ]);
 
-  const handleConfirmReset = async () => {
-    setIsResetting(true);
+  const handleOpenResetModal = async () => {
+    setAutoBackupFileName(null);
+    setAutoBackupError(null);
+    setIsResetModalOpen(true);
     try {
-      if (isPaired && sync.mySection) {
-        await resetSectionDatabase(sync.mySection);
-        await clearMySectionInCloud(sync.mySection);
-      } else {
-        await resetDatabase();
-      }
-      setActiveFilter('all');
-      setSearchQuery('');
-      setShowResetConfirm(false);
+      const { fileName } = await downloadBackupJson();
+      setAutoBackupFileName(fileName);
+    } catch (err) {
+      setAutoBackupError(
+        err instanceof Error ? err.message : 'স্বয়ংক্রিয় ব্যাকআপ ডাউনলোড ব্যর্থ হয়েছে।'
+      );
+    }
+  };
+
+  const handleResetCompleted = () => {
+    setActiveFilter('all');
+    setSearchQuery('');
+    setCloudRetryError(null);
+    setToastNotice({
+      type: 'success',
+      message: isPaired
+        ? `Section ${sync.mySection}-এর ডাটা ব্যাকআপসহ সফলভাবে রিসেট করা হয়েছে।`
+        : 'সকল শিক্ষার্থীর ডাটা ব্যাকআপসহ সফলভাবে রিসেট করা হয়েছে।',
+    });
+  };
+
+  const handleRetryCloudClearBanner = async () => {
+    if (!isPaired || !sync.mySection) return;
+    setIsRetryingCloudReset(true);
+    setCloudRetryError(null);
+    try {
+      await clearMySectionInCloud(sync.mySection);
+      setToastNotice({
+        type: 'success',
+        message: `ক্লাউড থেকে Section ${sync.mySection}-এর পুরোনো ডাটা সফলভাবে মুছে ফেলা হয়েছে।`,
+      });
+    } catch (err) {
+      setCloudRetryError(
+        extractSyncErrorMessage(err, 'ক্লাউড রিসেট ব্যর্থ হয়েছে। ইন্টারনেট সংযোগ পরীক্ষা করুন।')
+      );
     } finally {
-      setIsResetting(false);
+      setIsRetryingCloudReset(false);
     }
   };
 
@@ -272,68 +547,165 @@ export default function DataEntryView() {
     activeFilter === 'merit' ||
     activeFilter === 'first_consideration' ||
     activeFilter === 'second_consideration' ||
-    activeFilter === 'special_consideration';
+    activeFilter === 'special_consideration' ||
+    activeFilter === 'not_passed';
 
   return (
     <div className="max-w-6xl mx-auto space-y-2.5">
-      {/* Class Selection Bar (Guaranteed Single-Line for all 5 Classes) */}
-      <div className="bg-white dark:bg-gray-800 rounded-xl p-2.5 sm:p-3 border-2 border-gray-300 dark:border-gray-600 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-2.5">
-        <div className="flex items-center justify-between md:justify-start gap-2 shrink-0">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0 border border-blue-300 dark:border-blue-700">
-              <GraduationCap size={18} />
-            </div>
-            <div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs sm:text-sm font-black text-gray-950 dark:text-white leading-tight">
-                  শ্রেণি নির্বাচন
-                </span>
-                <span className="text-xs font-black text-blue-800 dark:text-blue-200 bg-blue-100 dark:bg-blue-950/80 px-2 py-0.5 rounded border border-blue-300 dark:border-blue-700">
-                  {className} শ্রেণি
-                </span>
+      {/* Class Selection Bar + Visible Working Label + Snapshots Trigger */}
+      <div className="bg-white dark:bg-gray-800 rounded-xl p-2.5 sm:p-3 border-2 border-gray-300 dark:border-gray-600 shadow-sm space-y-2.5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+          <div className="flex items-center justify-between md:justify-start gap-2 shrink-0">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0 border border-blue-300 dark:border-blue-700">
+                <GraduationCap size={18} />
               </div>
-              <p className="text-[11px] font-bold text-gray-600 dark:text-gray-300 hidden md:block">
-                নম্বর এন্ট্রির আগে নির্ধারিত শ্রেণি নির্বাচন করুন
-              </p>
+              <div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs sm:text-sm font-black text-gray-950 dark:text-white leading-tight">
+                    শ্রেণি নির্বাচন
+                  </span>
+                  <span className="text-xs font-black text-blue-800 dark:text-blue-200 bg-blue-100 dark:bg-blue-950/80 px-2 py-0.5 rounded border border-blue-300 dark:border-blue-700">
+                    {className} শ্রেণি
+                  </span>
+                </div>
+                <p className="text-xs font-bold text-gray-600 dark:text-gray-300 hidden md:block">
+                  নম্বর এন্ট্রির আগে নির্ধারিত শ্রেণি নির্বাচন করুন
+                </p>
+              </div>
             </div>
+            <span className="text-xs font-black text-purple-800 dark:text-purple-300 md:hidden bg-purple-50 dark:bg-purple-950/60 px-2 py-0.5 rounded border border-purple-200 dark:border-purple-800">
+              {isGpaClass ? 'GPA সিস্টেম' : 'নম্বর সিস্টেম'}
+            </span>
           </div>
-          <span className="text-[11px] font-black text-purple-700 dark:text-purple-300 md:hidden bg-purple-50 dark:bg-purple-950/60 px-2 py-0.5 rounded border border-purple-200 dark:border-purple-800">
-            {isGpaClass ? 'GPA সিস্টেম' : 'নম্বর সিস্টেম'}
-          </span>
+
+          {/* 5-Column Single Line Buttons: Guaranteed Never to Wrap into multiple lines */}
+          <div className="grid grid-cols-5 gap-1 sm:gap-1.5 w-full md:max-w-md">
+            {CLASSES.map((c) => {
+              const isSelected = className === c.value;
+              return (
+                <button
+                  key={c.value}
+                  type="button"
+                  onClick={() => handleClassChange(c.value)}
+                  className={`min-h-[42px] py-1.5 sm:py-2 px-1 rounded-lg text-xs font-black transition-all duration-150 cursor-pointer flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 text-center border-2 select-none leading-none ${
+                    isSelected
+                      ? 'bg-blue-600 text-white border-blue-700 shadow-sm ring-1 ring-blue-400'
+                      : 'bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-950 dark:text-gray-50 border-gray-300 dark:border-gray-500'
+                  }`}
+                >
+                  <span>{c.label}</span>
+                  {c.isGpa ? (
+                    <span
+                      className={`text-xs px-1 py-0.2 rounded font-black tracking-tight ${
+                        isSelected
+                          ? 'bg-blue-800 text-white'
+                          : 'bg-purple-200 text-purple-950 dark:bg-purple-900 dark:text-purple-100'
+                      }`}
+                    >
+                      GPA
+                    </span>
+                  ) : (
+                    <span className="hidden sm:inline text-xs opacity-85 font-bold">শ্রেণি</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {/* 5-Column Single Line Buttons: Guaranteed Never to Wrap into multiple lines */}
-        <div className="grid grid-cols-5 gap-1 sm:gap-1.5 w-full md:max-w-md">
-          {CLASSES.map((c) => {
-            const isSelected = className === c.value;
-            return (
+        {/* Visible Working Label: class · exam name · year + Quick Edit + Snapshots */}
+        <div className="pt-2 border-t border-gray-200 dark:border-gray-700 flex flex-wrap items-center justify-between gap-2">
+          {isEditingExamMeta ? (
+            <div className="flex flex-wrap items-center gap-1.5 flex-1">
+              <label htmlFor="entry-exam-type" className="sr-only">
+                পরীক্ষার নাম
+              </label>
+              <input
+                id="entry-exam-type"
+                type="text"
+                value={draftExamType}
+                onChange={(e) => setDraftExamType(e.target.value)}
+                onFocus={() => {
+                  isExamTypeFocusedRef.current = true;
+                  setSettingsFieldFocus('examType', true);
+                }}
+                onBlur={() => {
+                  isExamTypeFocusedRef.current = false;
+                  setSettingsFieldFocus('examType', false);
+                }}
+                placeholder="পরীক্ষার নাম"
+                className="min-h-[40px] h-10 px-2.5 rounded-lg border-2 border-blue-500 bg-white dark:bg-gray-900 text-xs font-black text-gray-950 dark:text-white placeholder:text-gray-600 dark:placeholder:text-gray-400 w-44 sm:w-52"
+              />
+              <label htmlFor="entry-exam-year" className="sr-only">
+                পরীক্ষার সাল
+              </label>
+              <input
+                id="entry-exam-year"
+                type="text"
+                value={draftExamYear}
+                onChange={(e) => setDraftExamYear(e.target.value)}
+                onFocus={() => {
+                  isExamYearFocusedRef.current = true;
+                  setSettingsFieldFocus('examYear', true);
+                }}
+                onBlur={() => {
+                  isExamYearFocusedRef.current = false;
+                  setSettingsFieldFocus('examYear', false);
+                }}
+                placeholder="সাল (যেমন ২০২৬)"
+                className="min-h-[40px] h-10 px-2.5 rounded-lg border-2 border-blue-500 bg-white dark:bg-gray-900 text-xs font-black text-gray-950 dark:text-white placeholder:text-gray-600 dark:placeholder:text-gray-400 w-28"
+              />
               <button
-                key={c.value}
                 type="button"
-                onClick={() => handleClassChange(c.value)}
-                className={`py-1.5 sm:py-2 px-1 rounded-lg text-xs font-black transition-all duration-150 cursor-pointer flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 text-center border-2 select-none leading-none ${
-                  isSelected
-                    ? 'bg-blue-600 text-white border-blue-700 shadow-sm ring-1 ring-blue-400'
-                    : 'bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-950 dark:text-gray-50 border-gray-300 dark:border-gray-500'
-                }`}
+                onClick={handleApplyExamMeta}
+                className="inline-flex items-center gap-1 min-h-[40px] px-3 rounded-lg text-xs font-black bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
               >
-                <span>{c.label}</span>
-                {c.isGpa ? (
-                  <span
-                    className={`text-[8.5px] sm:text-[9.5px] px-1 py-0.2 rounded font-black tracking-tight ${
-                      isSelected
-                        ? 'bg-blue-800 text-white'
-                        : 'bg-purple-200 text-purple-950 dark:bg-purple-900 dark:text-purple-100'
-                    }`}
-                  >
-                    GPA
-                  </span>
-                ) : (
-                  <span className="hidden sm:inline text-[10px] opacity-75 font-bold">শ্রেণি</span>
-                )}
+                <Check size={13} />
+                <span>প্রয়োগ</span>
               </button>
-            );
-          })}
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftExamType(examType);
+                  setDraftExamYear(examYear);
+                  setIsEditingExamMeta(false);
+                }}
+                className="min-h-[40px] px-3 rounded-lg text-xs font-bold bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:text-white cursor-pointer"
+              >
+                বাতিল
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="font-bold text-gray-600 dark:text-gray-300">সক্রিয় ডাটা:</span>
+              <span className="font-black text-slate-950 dark:text-white bg-slate-100 dark:bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600">
+                {buildSnapshotName(className, examType, examYear)}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftExamType(examType);
+                  setDraftExamYear(examYear);
+                  setIsEditingExamMeta(true);
+                }}
+                className="inline-flex items-center gap-1 min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-extrabold text-blue-700 dark:text-blue-300 bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/60 border border-blue-300 dark:border-blue-700 cursor-pointer"
+                title="পরীক্ষার নাম বা সাল পরিবর্তন করুন"
+              >
+                <Pencil size={12} />
+                <span>পরীক্ষা / সাল</span>
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setIsSnapshotsOpen(true)}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-black bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border-2 border-indigo-300 dark:bg-indigo-950/60 dark:hover:bg-indigo-950 dark:text-indigo-200 dark:border-indigo-700 cursor-pointer shrink-0"
+          >
+            <Camera size={13} className="shrink-0" />
+            <span>স্ন্যাপশট ({toBengaliNum(snapshotCount)})</span>
+          </button>
         </div>
       </div>
 
@@ -353,135 +725,165 @@ export default function DataEntryView() {
       {isReadOnlyPartnerSection && sync.mySection && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-50/90 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs">
           <div className="flex items-center gap-2">
-            <Lock size={14} className="text-amber-600 dark:text-amber-400 shrink-0" />
+            <Lock size={14} className="text-amber-700 dark:text-amber-400 shrink-0" />
             <span>
-              Viewing <strong>Section {selectedSection} ({isClass10 ? (selectedSection === 'A' ? "শাখা 'ক'" : "শাখা 'খ'") : `${getBengaliSection(selectedSection)} শাখা`})</strong> in{' '}
-              <strong>Read-Only Mode</strong>
+              <strong>{isClass10 ? (selectedSection === 'A' ? "শাখা 'ক'" : "শাখা 'খ'") : `${getBengaliSection(selectedSection)} শাখা`}</strong>{' '}
+              <strong>শুধুমাত্র দেখার মোডে</strong> দেখছেন
               {sync.partnerMember?.displayName
                 ? ` (${sync.partnerMember.displayName})`
                 : ''}
-              .
+              ।
             </span>
           </div>
           <button
             type="button"
             onClick={() => handleSectionChange(sync.mySection!)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shrink-0 transition-colors cursor-pointer"
+            className="flex items-center gap-1 min-h-[40px] px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shrink-0 transition-colors cursor-pointer"
           >
-            <span>Edit Section {sync.mySection}</span>
+            <span>{getBengaliSection(sync.mySection)} শাখা এন্ট্রি করুন</span>
             <ArrowRight size={12} />
           </button>
         </div>
       )}
 
-      {/* Compact Roster Toolbar: Student Count, Sort Info & Reset Button */}
+      {/* Persistent Error Banner if Paired Local Reset Couldn't Clear Cloud */}
+      {isPaired && sync.pendingCloudReset && sync.mySection && (
+        <div
+          role="alert"
+          className="p-3 rounded-xl bg-red-50 dark:bg-red-950/70 border-2 border-red-500 text-red-950 dark:text-red-100 text-xs sm:text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-sm"
+        >
+          <div className="flex items-start gap-2">
+            <ShieldAlert size={18} className="text-red-700 dark:text-red-300 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 font-bold">
+              <p className="font-black text-red-800 dark:text-red-200">
+                ক্লাউড থেকে {getBengaliSection(sync.mySection)} শাখার ডাটা মুছা এখনো বাকি রয়েছে!
+              </p>
+              <p className="text-xs leading-snug">
+                {cloudRetryError ||
+                  'লোকাল ডাটা মুছে ফেলা হয়েছে এবং পরবর্তী সিঙ্কেও পুরোনো ডাটা ফিরে আসবে না। অনলাইনে এসে নিচের বাটনে চাপ দিয়ে ক্লাউড থেকেও মুছে দিন।'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isRetryingCloudReset}
+            onClick={handleRetryCloudClearBanner}
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-black shrink-0 cursor-pointer disabled:opacity-60"
+          >
+            {isRetryingCloudReset ? (
+              <>
+                <Loader2 size={13} className="animate-spin" />
+                <span>চেষ্টা চলছে...</span>
+              </>
+            ) : (
+              <>
+                <RefreshCw size={13} />
+                <span>ক্লাউড রিসেট আবার চেষ্টা করুন</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
+      {/* Compact Roster Toolbar: Student Count, শেষ রোল, Sort Info & Data Safety Controls */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-gray-800 dark:text-gray-200">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <span className="font-black text-gray-950 dark:text-white">
-            {displayedStudents.length} Students
+            {toBengaliNum(displayedStudents.length)} জন শিক্ষার্থী
           </span>
           {displayedStudents.length !== (sectionStudents?.length || 0) && (
-            <span className="text-gray-600 dark:text-gray-400 font-bold">
-              (of {sectionStudents?.length || 0})
+            <span className="text-gray-600 dark:text-gray-300 font-bold">
+              (মোট {toBengaliNum(sectionStudents?.length || 0)})
             </span>
           )}
-          <span className="text-gray-400 dark:text-gray-500">•</span>
+          <span className="text-gray-600 dark:text-gray-400">•</span>
           {isConsiderationFilterActive ? (
             <span className="text-blue-700 dark:text-blue-400 font-extrabold flex items-center gap-1">
               <ArrowDownWideNarrow size={13} />
-              {isGpaClass && activeFilter === 'merit' ? 'Highest GPA & Marks First' : 'Highest Marks First'}
+              {isGpaClass && activeFilter === 'merit'
+                ? 'সর্বোচ্চ জিপিএ ও নম্বর অনুযায়ী'
+                : 'সর্বোচ্চ নম্বর অনুযায়ী'}
             </span>
           ) : (
             <span className="text-gray-700 dark:text-gray-300 font-bold flex items-center gap-1">
               <ArrowUpDown size={13} />
-              Roll 1–{sectionStudents?.length || 200}
+              রোল ১–{toBengaliNum(visibleMaxRoll)}
             </span>
           )}
+
+          <div className="inline-flex items-center gap-1.5 ml-1 bg-white dark:bg-gray-800 px-2.5 min-h-[40px] rounded-lg border border-gray-300 dark:border-gray-600">
+            <label
+              htmlFor="entry-last-roll"
+              className="font-extrabold text-gray-700 dark:text-gray-200 cursor-pointer"
+            >
+              শেষ রোল:
+            </label>
+            <input
+              id="entry-last-roll"
+              type="text"
+              inputMode="numeric"
+              value={lastRollInput}
+              onChange={(e) => handleLastRollInputChange(e.target.value)}
+              onBlur={handleLastRollInputBlur}
+              className="w-12 h-9 text-center font-black text-gray-950 dark:text-white bg-transparent border-b border-gray-400 dark:border-gray-500 focus:border-blue-600 tabular-nums"
+            />
+          </div>
         </div>
 
-        {!isReadOnlyPartnerSection && (
-          <div>
-            {!showResetConfirm ? (
-              <button
-                type="button"
-                onClick={() => setShowResetConfirm(true)}
-                className="flex items-center gap-1 px-2.5 py-1 text-xs font-bold text-red-700 hover:bg-red-100 dark:text-red-300 dark:hover:bg-red-950/60 rounded-md transition-colors cursor-pointer border border-red-300 dark:border-red-800"
-              >
-                <RotateCcw size={12} />
-                {isPaired ? `Reset Sec ${sync.mySection}` : 'Reset All'}
-              </button>
-            ) : (
-              <div className="flex items-center gap-1.5 bg-red-100 dark:bg-red-950 border-2 border-red-400 dark:border-red-700 px-2.5 py-1 rounded-lg">
-                <span className="text-[11px] font-black text-red-950 dark:text-red-100">
-                  {isPaired ? `Clear Sec ${sync.mySection}?` : 'Clear A & B?'}
-                </span>
-                <button
-                  type="button"
-                  disabled={isResetting}
-                  onClick={handleConfirmReset}
-                  className="px-2 py-0.5 text-[11px] font-black bg-red-600 text-white rounded hover:bg-red-700 cursor-pointer shadow-xs"
-                >
-                  {isResetting ? '...' : 'Confirm'}
-                </button>
-                <button
-                  type="button"
-                  disabled={isResetting}
-                  onClick={() => setShowResetConfirm(false)}
-                  className="px-1.5 py-0.5 text-[11px] font-bold text-gray-800 dark:text-gray-200 hover:underline cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+        <DataSafetyButtons
+          showResetButton={!isReadOnlyPartnerSection}
+          onShowResetModal={handleOpenResetModal}
+          onNotice={(type, message) => setToastNotice({ type, message })}
+        />
       </div>
 
       {/* Student List */}
       <div>
         {!selectedSection ? (
-          <div className="text-center py-12 text-gray-500 dark:text-gray-400 bg-white dark:bg-gray-800 rounded-2xl border border-dashed border-gray-200 dark:border-gray-700">
-            Please select a section to begin data entry.
+          <div className="text-center py-12 text-gray-600 dark:text-gray-300 bg-white dark:bg-gray-800 rounded-2xl border border-dashed border-gray-200 dark:border-gray-700">
+            নম্বর এন্ট্রি শুরু করতে অনুগ্রহ করে একটি শাখা নির্বাচন করুন।
           </div>
         ) : sectionStudents === undefined ? (
-          <div className="text-center py-16 text-gray-500 dark:text-gray-400 bg-white dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700">
+          <div className="text-center py-16 text-gray-600 dark:text-gray-300 bg-white dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700">
             <div className="animate-pulse space-y-3 max-w-sm mx-auto">
               <div className="h-4 bg-gray-200 dark:bg-gray-700 rounded w-3/4 mx-auto"></div>
               <div className="h-4 bg-gray-200 dark:bg-gray-700 rounded w-1/2 mx-auto"></div>
             </div>
-            <p className="mt-4 text-sm">Loading student database...</p>
+            <p className="mt-4 text-sm">শিক্ষার্থীর তালিকা লোড হচ্ছে...</p>
           </div>
         ) : displayedStudents.length === 0 ? (
           <div className="text-center py-16 bg-white dark:bg-gray-800 rounded-2xl border border-gray-100 dark:border-gray-700 p-6 space-y-3">
-            <div className="w-12 h-12 rounded-full bg-gray-100 dark:bg-gray-700 flex items-center justify-center mx-auto text-gray-400">
+            <div className="w-12 h-12 rounded-full bg-gray-100 dark:bg-gray-700 flex items-center justify-center mx-auto text-gray-600 dark:text-gray-300">
               <Users size={24} />
             </div>
             <p className="text-base font-semibold text-gray-800 dark:text-gray-200">
-              No students found
+              কোনো শিক্ষার্থী পাওয়া যায়নি
             </p>
-            <p className="text-sm text-gray-500 dark:text-gray-400 max-w-md mx-auto">
+            <p className="text-sm text-gray-600 dark:text-gray-300 max-w-md mx-auto">
               {searchQuery
-                ? `No students in section ${selectedSection} matched the search query "${searchQuery}".`
+                ? `${getBengaliSection(selectedSection)} শাখায় "${searchQuery}" রোলের সাথে মিলে এমন কোনো শিক্ষার্থী পাওয়া যায়নি।`
                 : activeFilter !== 'all'
-                ? `No students in this section currently belong to the selected category.`
-                : 'No student records found in this section.'}
+                ? 'এই শাখায় নির্বাচিত ক্যাটাগরিতে এখনো কোনো শিক্ষার্থী নেই।'
+                : 'এই শাখায় এখনো কোনো শিক্ষার্থীর তথ্য নেই।'}
             </p>
             {(searchQuery || activeFilter !== 'all') && (
               <div className="pt-2 flex justify-center gap-2">
                 {searchQuery && (
                   <button
+                    type="button"
                     onClick={() => setSearchQuery('')}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:text-white"
+                    className="min-h-[40px] px-3.5 py-1.5 text-xs font-bold rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:text-white cursor-pointer"
                   >
-                    Clear Search
+                    সার্চ মুছুন
                   </button>
                 )}
                 {activeFilter !== 'all' && (
                   <button
+                    type="button"
                     onClick={() => setActiveFilter('all')}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
+                    className="min-h-[40px] px-3.5 py-1.5 text-xs font-bold rounded-lg bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
                   >
-                    Show All Students
+                    সকল শিক্ষার্থী দেখুন
                   </button>
                 )}
               </div>
@@ -497,11 +899,115 @@ export default function DataEntryView() {
                 readOnly={isReadOnlyPartnerSection}
                 isGpaClass={isGpaClass}
                 isClass10={isClass10}
+                minMarks={minMarks}
+                maxFailedSubjects={maxFailedSubjects}
               />
             ))}
+
+            {visibleMaxRoll < 200 &&
+              !searchQuery.trim() &&
+              (activeFilter === 'all' || activeFilter === 'pending') && (
+                <div className="pt-2 pb-4 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={handleShowMoreRolls}
+                    className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-xl text-xs sm:text-sm font-black bg-white hover:bg-blue-50 dark:bg-gray-800 dark:hover:bg-gray-700 text-blue-700 dark:text-blue-300 border-2 border-blue-400 dark:border-blue-700 shadow-xs transition-colors cursor-pointer"
+                  >
+                    <span>
+                      আরও রোল দেখান ({toBengaliNum(visibleMaxRoll + 1)}–
+                      {toBengaliNum(Math.min(200, visibleMaxRoll + 20))})
+                    </span>
+                  </button>
+                </div>
+              )}
           </div>
         )}
       </div>
+
+      {/* Context Switch Guard Modal */}
+      <ContextChangeGuardModal
+        pendingChange={pendingContextChange}
+        onCancel={() => {
+          setPendingContextChange(null);
+          setDraftExamType(examType);
+          setDraftExamYear(examYear);
+        }}
+        onCompleted={(res) => {
+          setPendingContextChange(null);
+          setIsEditingExamMeta(false);
+          setClassName(res.nextClassName);
+          setExamType(res.nextExamType);
+          setExamYear(res.nextExamYear);
+          setDraftExamType(res.nextExamType);
+          setDraftExamYear(res.nextExamYear);
+          setActiveFilter('all');
+          setSearchQuery('');
+
+          if (res.cloudClearError) {
+            setCloudRetryError(res.cloudClearError);
+            setToastNotice({
+              type: 'error',
+              message: `নতুন শ্রেণি/পরীক্ষায় পরিবর্তন হয়েছে, তবে ক্লাউড ডাটা মুছতে ব্যর্থ হয়েছে: ${res.cloudClearError}`,
+            });
+          } else if (res.mode === 'snapshot') {
+            setToastNotice({
+              type: 'success',
+              message: `স্ন্যাপশট সেভ হয়েছে (${res.snapshotName}) এবং নতুন তালিকায় পরিবর্তন সম্পন্ন হয়েছে।`,
+            });
+          } else {
+            setToastNotice({
+              type: 'success',
+              message: `ব্যাকআপ ডাউনলোড (${res.backupFileName}) করে নতুন তালিকায় শুরু হয়েছে।`,
+            });
+          }
+        }}
+      />
+
+      {/* Snapshots Screen Modal */}
+      <SnapshotsModal
+        isOpen={isSnapshotsOpen}
+        onClose={() => setIsSnapshotsOpen(false)}
+        onNotice={(type, message) => setToastNotice({ type, message })}
+      />
+
+      {/* Reset Confirmation Modal with Auto-Backup + Typed Confirmation */}
+      <ResetConfirmationModal
+        isOpen={isResetModalOpen}
+        onClose={() => setIsResetModalOpen(false)}
+        onResetCompleted={handleResetCompleted}
+        autoBackupFileName={autoBackupFileName}
+        autoBackupError={autoBackupError}
+      />
+
+      {/* Toast Notification */}
+      {toastNotice && (
+        <div className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 max-w-sm">
+          <div
+            className={`flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg border-2 text-xs sm:text-sm font-bold ${
+              toastNotice.type === 'success'
+                ? 'bg-emerald-950 text-emerald-50 border-emerald-500'
+                : toastNotice.type === 'error'
+                ? 'bg-red-950 text-red-50 border-red-500'
+                : 'bg-slate-900 text-slate-50 border-slate-600'
+            }`}
+          >
+            {toastNotice.type === 'success' ? (
+              <CheckCircle2 size={17} className="text-emerald-400 shrink-0" />
+            ) : (
+              <ShieldAlert size={17} className="text-amber-400 shrink-0" />
+            )}
+            <span className="flex-1 leading-snug">{toastNotice.message}</span>
+            <button
+              type="button"
+              onClick={() => setToastNotice(null)}
+              aria-label="বার্তা বন্ধ করুন"
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-300 hover:text-white cursor-pointer"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -38,6 +38,22 @@ service cloud.firestore {
         );
     }
 
+    function isLastMember(workspaceId) {
+      let ws = getWorkspace(workspaceId);
+      return isSignedIn() &&
+        ws.memberUids is list &&
+        ws.memberUids.size() <= 1 &&
+        request.auth.uid in ws.memberUids;
+    }
+
+    function isPairCodeValidForJoin(pairCode) {
+      let pairCodeDoc = get(/databases/$(database)/documents/pairCodes/$(pairCode)).data;
+      return pairCodeDoc != null &&
+        pairCodeDoc.isFull == false &&
+        pairCodeDoc.expiresAt is timestamp &&
+        request.time < pairCodeDoc.expiresAt;
+    }
+
     function isValidSectionMember(member, expectedUid) {
       return member is map &&
         member.keys().hasAll(['uid', 'displayName', 'email', 'joinedAt']) &&
@@ -52,14 +68,16 @@ service cloud.firestore {
       let fails = data.get('failedSubjects', null);
       let gpaVal = data.get('gpa', null);
       return data.keys().hasOnly([
-          'roll', 'section', 'name', 'totalMarks', 'failedSubjects', 'gpa', 'updatedBy', 'updatedAt'
+          'roll', 'section', 'name', 'totalMarks', 'failedSubjects', 'gpa', 'excluded', 'exempt', 'updatedBy', 'updatedAt'
         ]) &&
         data.keys().hasAll([
-          'roll', 'section', 'name', 'totalMarks', 'failedSubjects', 'updatedBy', 'updatedAt'
+          'roll', 'section', 'totalMarks', 'failedSubjects', 'updatedBy', 'updatedAt'
         ]) &&
         data.roll is int && data.roll >= 1 && data.roll <= 200 &&
         data.section in ['A', 'B'] &&
-        data.name is string && data.name.size() <= 120 &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 120)) &&
+        (!('excluded' in data) || data.excluded is bool) &&
+        (!('exempt' in data) || data.exempt is bool) &&
         (marks == null || (marks is int && marks >= 0 && marks <= 1150)) &&
         (fails == null || (fails is int && fails >= 0 && fails <= 9)) &&
         (gpaVal == null || (gpaVal is number && gpaVal >= 0 && gpaVal <= 5.0)) &&
@@ -91,28 +109,35 @@ service cloud.firestore {
       allow get: if isSignedIn();
       allow list: if false;
 
-      // Creator creates a pair code pointing to their workspace
+      // Creator creates a pair code pointing to their workspace with a 24-hour expiration
       allow create: if isSignedIn() &&
         code.size() == 6 &&
         request.resource.data.keys().hasOnly([
-          'code', 'workspaceId', 'creatorUid', 'openSection', 'isFull', 'createdAt'
+          'code', 'workspaceId', 'creatorUid', 'openSection', 'isFull', 'createdAt', 'expiresAt'
+        ]) &&
+        request.resource.data.keys().hasAll([
+          'code', 'workspaceId', 'creatorUid', 'openSection', 'isFull', 'createdAt', 'expiresAt'
         ]) &&
         request.resource.data.code == code &&
         request.resource.data.creatorUid == request.auth.uid &&
         request.resource.data.openSection in ['A', 'B'] &&
-        request.resource.data.isFull == false;
+        request.resource.data.isFull == false &&
+        request.resource.data.expiresAt is timestamp &&
+        request.resource.data.expiresAt > request.time;
 
-      // Creator can update their pairCode doc; non-creator can ONLY flip isFull from false -> true
+      // Creator can update their pairCode doc; non-creator can ONLY flip isFull from false -> true if not expired
       allow update: if isSignedIn() && (
         resource.data.creatorUid == request.auth.uid ||
         (
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isFull']) &&
           resource.data.isFull == false &&
-          request.resource.data.isFull == true
+          request.resource.data.isFull == true &&
+          resource.data.expiresAt is timestamp &&
+          request.time < resource.data.expiresAt
         )
       );
 
-      // Creator or workspace member can delete old pair code when regenerating
+      // Creator or workspace member can delete old pair code when regenerating or unpairing
       allow delete: if isSignedIn() && (
         resource.data.creatorUid == request.auth.uid ||
         isMemberOfWorkspaceId(resource.data.workspaceId)
@@ -155,7 +180,7 @@ service cloud.firestore {
       // Updates allowed in two strict cases:
       // Case 1: Existing member either (a) updating settings, pairCode, and updatedAt,
       //         or (b) unpairing self (memberUids becomes old list minus self, own section slot becomes null, everything else unchanged).
-      // Case 2: Second teacher joining into the single open section slot (memberUids keeps existing member + adds self; settings, creatorUid, pairCode, workspaceId unchanged).
+      // Case 2: Second teacher joining into the single open section slot (matching pairCode is not full and not expired).
       allow update: if isSignedIn() && (
         (
           isMember(resource.data) && (
@@ -200,6 +225,7 @@ service cloud.firestore {
           request.resource.data.memberUids.size() == 2 &&
           request.auth.uid in request.resource.data.memberUids &&
           request.resource.data.memberUids.hasAll(resource.data.memberUids) &&
+          isPairCodeValidForJoin(resource.data.pairCode) &&
           (
             (
               resource.data.sectionA == null &&
@@ -217,7 +243,11 @@ service cloud.firestore {
         )
       );
 
-      allow delete: if isSignedIn() && resource.data.creatorUid == request.auth.uid;
+      // When the last member leaves (unpair), allow deleting the workspace document (while memberUids has at most one entry)
+      allow delete: if isSignedIn() &&
+        resource.data.memberUids is list &&
+        resource.data.memberUids.size() <= 1 &&
+        request.auth.uid in resource.data.memberUids;
 
       // ===============================================================
       // Students Subcollection (/workspaces/{workspaceId}/students/{studentDocId})
@@ -231,8 +261,8 @@ service cloud.firestore {
           studentDocId == (request.resource.data.section + '_' + string(request.resource.data.roll)) &&
           isValidStudent(request.resource.data);
 
-        // Delete uses ONLY ONE get() call via isAssignedToSection
-        allow delete: if isAssignedToSection(workspaceId, resource.data.section);
+        // Delete uses isAssignedToSection for section resets OR isLastMember when the last teacher unpairs
+        allow delete: if isAssignedToSection(workspaceId, resource.data.section) || isLastMember(workspaceId);
       }
     }
   }
