@@ -141,6 +141,9 @@ const StudentRow = React.memo(function StudentRow({
 
   const marksFocusedRef = useRef(false);
   const gpaFocusedRef = useRef(false);
+  const marksInputRef = useRef<HTMLInputElement | null>(null);
+  const gpaInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFocusedInputRef = useRef<'marks' | 'gpa' | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -341,12 +344,40 @@ const StudentRow = React.memo(function StudentRow({
     commitTextInputs(totalMarksRef.current, normalizedGpa);
   };
 
+  const handleFailedSubjectMouseDown = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    if (readOnly) {
+      lastFocusedInputRef.current = null;
+      return;
+    }
+    const active = document.activeElement;
+    if (marksInputRef.current && active === marksInputRef.current) {
+      lastFocusedInputRef.current = 'marks';
+    } else if (gpaInputRef.current && active === gpaInputRef.current) {
+      lastFocusedInputRef.current = 'gpa';
+    } else {
+      lastFocusedInputRef.current = null;
+    }
+  };
+
   const handleFailedSubjectsClick = (num: number) => {
-    if (readOnly) return;
+    if (readOnly) {
+      lastFocusedInputRef.current = null;
+      return;
+    }
     const nextVal = failedSubjects === num ? undefined : num;
     setFailedSubjects(nextVal);
     // Keep stored GPA intact when failedSubjects > 0; only failedSubjects changes.
     saveToDb({ failedSubjects: nextVal });
+
+    const prevFocused = lastFocusedInputRef.current;
+    lastFocusedInputRef.current = null;
+    if (prevFocused) {
+      const target = prevFocused === 'marks' ? marksInputRef.current : gpaInputRef.current;
+      if (target && target.isConnected && document.activeElement !== target) {
+        target.focus({ preventScroll: true });
+      }
+    }
   };
 
   const clearLongPressTimer = useCallback(() => {
@@ -667,6 +698,7 @@ const StudentRow = React.memo(function StudentRow({
             </label>
             <div className="relative">
               <input
+                ref={marksInputRef}
                 id={`marks-${student.section}-${student.roll}`}
                 type="text"
                 inputMode="numeric"
@@ -724,6 +756,7 @@ const StudentRow = React.memo(function StudentRow({
                   )}
               </div>
               <input
+                ref={gpaInputRef}
                 id={`gpa-${student.section}-${student.roll}`}
                 type="text"
                 inputMode="decimal"
@@ -799,6 +832,7 @@ const StudentRow = React.memo(function StudentRow({
                     key={num}
                     type="button"
                     disabled={readOnly}
+                    onMouseDown={handleFailedSubjectMouseDown}
                     onClick={() => handleFailedSubjectsClick(num)}
                     aria-pressed={isSelected}
                     aria-label={`${toBengaliNum(num)}টি ফেইল বিষয়`}
