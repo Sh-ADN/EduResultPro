@@ -38,7 +38,7 @@ import {
   sanitizeSharedSectionName,
   toBengaliNum,
 } from '../utils/bengali';
-import { DEFAULT_LAST_ROLL, parseLastRoll, parseMaxFailedSubjects } from '../utils/engine';
+import { parseLastRoll, parseMaxFailedSubjects } from '../utils/engine';
 import {
   GPA_DECIMAL_PLACES,
   MAX_GPA,
@@ -382,7 +382,6 @@ export function generatePairCode(): string {
 
 function getDefaultSettingsFromLocal(uid?: string): WorkspaceSettings {
   const savedClass = localStorage.getItem('className');
-  const localLastRoll = parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL;
   return {
     minMarks: Number(localStorage.getItem('minMarks') || 0),
     maxFailedSubjects: parseMaxFailedSubjects(localStorage.getItem('maxFailedSubjects')),
@@ -396,8 +395,6 @@ function getDefaultSettingsFromLocal(uid?: string): WorkspaceSettings {
     sectionName: sanitizeSharedSectionName(localStorage.getItem('sectionName')),
     teacher1: localStorage.getItem('teacher1') || '',
     teacher2: localStorage.getItem('teacher2') || '',
-    lastRollA: localLastRoll,
-    lastRollB: localLastRoll,
     updatedBy: uid || auth.currentUser?.uid || '',
     updatedAt: new Date().toISOString(),
   };

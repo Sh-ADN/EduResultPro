@@ -6,7 +6,9 @@ import {
   CAT_NOT_PASSED,
   CAT_SPEC_CONS,
   classifyStudent,
+  formatEmptySectionsNotice,
   formatPendingRollMessage,
+  getEmptySections,
   getPendingRolls,
   rankAndClassifyStudents,
 } from './engine';
@@ -218,5 +220,53 @@ describe('EduResult Pro ranking, classification, and GPA rules', () => {
     const ranked = rankAndClassifyStudents(students, { isGpaClass: true });
     // 4.996 rounds to 5.00, beating 5.00 with 810 marks; both beat 4.85 with 950 marks
     expect(ranked.map((s) => `${s.section}${s.roll}`)).toEqual(['B3', 'A2', 'A1']);
+  });
+
+  it('gives one-line notice for an unused section and does not list its rolls as pending', () => {
+    const students: Student[] = [
+      makeStudent({ roll: 1, section: 'A', totalMarks: 700, failedSubjects: 0 }),
+      makeStudent({ roll: 1, section: 'B' }),
+      makeStudent({ roll: 2, section: 'B' }),
+    ];
+
+    expect(getEmptySections(students)).toEqual(['B']);
+    expect(formatEmptySectionsNotice(getEmptySections(students))).toBe(
+      'খ শাখায় এখনো কোনো এন্ট্রি নেই'
+    );
+    expect(getPendingRolls(students, { isGpaClass: false }, { lastRollA: 1, lastRollB: 60 })).toEqual([]);
+  });
+
+  it('uses automatic mode (highest roll with data) when শেষ রোল is never set', () => {
+    const students: Student[] = [
+      makeStudent({ roll: 1, section: 'A', totalMarks: 800, failedSubjects: 0 }),
+      makeStudent({ roll: 2, section: 'A' }),
+      makeStudent({ roll: 3, section: 'A', totalMarks: 750, failedSubjects: 0 }),
+      makeStudent({ roll: 4, section: 'A' }),
+      makeStudent({ roll: 5, section: 'A' }),
+    ];
+
+    const pending = getPendingRolls(students, { isGpaClass: false });
+    expect(pending.map((s) => `${s.section}${s.roll}`)).toEqual(['A2']);
+  });
+
+  it('catches a blank last roll when শেষ রোল is saved', () => {
+    const students: Student[] = [
+      makeStudent({ roll: 1, section: 'A', totalMarks: 800, failedSubjects: 0 }),
+      makeStudent({ roll: 2, section: 'A', totalMarks: 750, failedSubjects: 0 }),
+    ];
+
+    const pending = getPendingRolls(students, { isGpaClass: false }, { lastRollA: 4 });
+    expect(pending.map((s) => `${s.section}${s.roll}`)).toEqual(['A3', 'A4']);
+  });
+
+  it('skips বাদ rolls inside a saved শেষ রোল range while still catching blank rolls', () => {
+    const students: Student[] = [
+      makeStudent({ roll: 1, section: 'A', totalMarks: 800, failedSubjects: 0 }),
+      makeStudent({ roll: 2, section: 'A', excluded: true }),
+      makeStudent({ roll: 3, section: 'A' }),
+    ];
+
+    const pending = getPendingRolls(students, { isGpaClass: false }, { lastRollA: 3 });
+    expect(pending.map((s) => `${s.section}${s.roll}`)).toEqual(['A3']);
   });
 });

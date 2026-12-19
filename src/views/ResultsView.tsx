@@ -3,8 +3,8 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, hasAnyStudentMarks, type Student } from '../db';
 import {
   compileResults,
-  DEFAULT_LAST_ROLL,
   formatPendingRollsWarning,
+  getEmptySections,
   getPendingRolls,
   parseLastRoll,
   parseMaxFailedSubjects,
@@ -289,6 +289,7 @@ export default function ResultsView({
   const sync = useSyncState();
   const [results, setResults] = useState<Student[]>([]);
   const [pendingIncomplete, setPendingIncomplete] = useState<Student[]>([]);
+  const [emptySections, setEmptySections] = useState<('A' | 'B')[]>([]);
   const [loading, setLoading] = useState(true);
   const [topStudentNames, setTopStudentNames] = useState<Record<string, string>>(() =>
     readTopNamesForContext(
@@ -336,8 +337,8 @@ export default function ResultsView({
 
   const [teacher1, setTeacher1] = useState(() => localStorage.getItem('teacher1') || '');
   const [teacher2, setTeacher2] = useState(() => localStorage.getItem('teacher2') || '');
-  const [localEntryLastRoll, setLocalEntryLastRoll] = useState<number>(
-    () => parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL
+  const [localEntryLastRoll, setLocalEntryLastRoll] = useState<number | undefined>(
+    () => parseLastRoll(localStorage.getItem('entryLastRoll')) ?? undefined
   );
   const [remoteLastRollA, setRemoteLastRollA] = useState<number | undefined>(() =>
     parseLastRoll(sync.workspace?.settings?.lastRollA) ?? undefined
@@ -424,13 +425,13 @@ export default function ResultsView({
   const isPaired = Boolean(sync.workspace && sync.mySection);
   const partnerSection: 'A' | 'B' | null =
     isPaired && sync.mySection ? (sync.mySection === 'A' ? 'B' : 'A') : null;
-  const lastRollA = isPaired
+  const lastRollA: number | undefined = isPaired
     ? (parseLastRoll(sync.workspace?.settings?.lastRollA ?? remoteLastRollA) ??
-      (sync.mySection === 'A' ? localEntryLastRoll : DEFAULT_LAST_ROLL))
+      (sync.mySection === 'A' ? localEntryLastRoll : undefined))
     : localEntryLastRoll;
-  const lastRollB = isPaired
+  const lastRollB: number | undefined = isPaired
     ? (parseLastRoll(sync.workspace?.settings?.lastRollB ?? remoteLastRollB) ??
-      (sync.mySection === 'B' ? localEntryLastRoll : DEFAULT_LAST_ROLL))
+      (sync.mySection === 'B' ? localEntryLastRoll : undefined))
     : localEntryLastRoll;
   const effectiveSectionName = getPrintedSectionLabel(
     className,
@@ -550,7 +551,7 @@ export default function ResultsView({
       setTeacher1(restored.teacher1);
       setTeacher2(restored.teacher2);
       setLocalEntryLastRoll(
-        parseLastRoll(localStorage.getItem('entryLastRoll')) ?? DEFAULT_LAST_ROLL
+        parseLastRoll(localStorage.getItem('entryLastRoll')) ?? undefined
       );
       setTopStudentNames(
         readTopNamesForContext(
@@ -713,6 +714,7 @@ export default function ResultsView({
     if (requestId !== compileRequestIdRef.current) return;
     const allStudents = await db.students.toArray();
     if (requestId !== compileRequestIdRef.current) return;
+    const emptySecs = getEmptySections(allStudents, { targetSection });
     const incomplete = getPendingRolls(
       allStudents,
       { minMarks, maxFailedSubjects, isGpaClass },
@@ -721,6 +723,7 @@ export default function ResultsView({
     if (requestId !== compileRequestIdRef.current) return;
     setResults(compiled);
     setPendingIncomplete(incomplete);
+    setEmptySections(emptySecs);
     setLoading(false);
   };
 
@@ -1100,11 +1103,12 @@ export default function ResultsView({
     }
   };
 
+  const hasPendingRolls = pendingIncomplete.length > 0;
   const pendingWarningText = formatPendingRollsWarning(pendingIncomplete, { isGpaClass });
   const hasPartnerPending =
     partnerSection !== null &&
     pendingIncomplete.some((s) => (s.section || 'A').toUpperCase() === partnerSection);
-  const hasExportWarning = pendingIncomplete.length > 0 || hasMissingTopNames;
+  const hasExportWarning = hasPendingRolls || hasMissingTopNames;
 
   const activePrompt = pendingAction ? getPromptConfig(pendingAction) : null;
 
@@ -1372,8 +1376,14 @@ export default function ResultsView({
           <div className="flex flex-wrap items-center gap-1.5 text-slate-700 dark:text-slate-200">
             <Hash size={13} className="text-slate-600 dark:text-slate-300 shrink-0" />
             <span>
-              শেষ রোল — ক শাখা: <strong className="font-black">{toBengaliNum(lastRollA)}</strong>, খ শাখা:{' '}
-              <strong className="font-black">{toBengaliNum(lastRollB)}</strong>
+              শেষ রোল — ক শাখা:{' '}
+              <strong className="font-black">
+                {lastRollA !== undefined ? toBengaliNum(lastRollA) : 'স্বয়ংক্রিয়'}
+              </strong>
+              , খ শাখা:{' '}
+              <strong className="font-black">
+                {lastRollB !== undefined ? toBengaliNum(lastRollB) : 'স্বয়ংক্রিয়'}
+              </strong>
               {isClass10 && (
                 <span className="ml-1.5 text-slate-600 dark:text-slate-300">
                   (এখন শুধুমাত্র {getBengaliSection(class10Section)} শাখা যাচাই হচ্ছে)
@@ -1384,8 +1394,8 @@ export default function ResultsView({
         </div>
       </div>
 
-      {/* On-Screen Exempt Rolls & Incomplete Rolls Notes (NOT Printed / Outside #printable-area) */}
-      {(exemptStudents.length > 0 || pendingIncomplete.length > 0) && (
+      {/* On-Screen Exempt Rolls, Empty Section Notices & Incomplete Rolls Notes (NOT Printed / Outside #printable-area) */}
+      {(exemptStudents.length > 0 || pendingIncomplete.length > 0 || emptySections.length > 0) && (
         <div className="space-y-2 mb-4 print:hidden">
           {exemptStudents.length > 0 && (
             <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-xl bg-teal-50 dark:bg-teal-950/50 border-2 border-teal-400 dark:border-teal-700 text-xs sm:text-sm font-bold text-teal-950 dark:text-teal-100">
@@ -1398,6 +1408,17 @@ export default function ResultsView({
                     .join(', ')}
                 </span>
               </span>
+            </div>
+          )}
+
+          {emptySections.length > 0 && (
+            <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/80 border-2 border-slate-300 dark:border-slate-600 text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100">
+              <Info size={16} className="text-slate-600 dark:text-slate-300 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                {emptySections.map((sec) => (
+                  <p key={sec}>{getBengaliSection(sec)} শাখায় এখনো কোনো এন্ট্রি নেই</p>
+                ))}
+              </div>
             </div>
           )}
 
@@ -1630,6 +1651,17 @@ export default function ResultsView({
               {activePrompt.description}
             </p>
 
+            {emptySections.length > 0 && (
+              <div className="mb-3 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-300 dark:border-slate-600 text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-bold flex items-start gap-2">
+                <Info size={16} className="text-slate-600 dark:text-slate-300 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  {emptySections.map((sec) => (
+                    <p key={sec}>{getBengaliSection(sec)} শাখায় এখনো কোনো এন্ট্রি নেই</p>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {pendingIncomplete.length > 0 && (
               <div
                 role="alert"
@@ -1693,7 +1725,7 @@ export default function ResultsView({
                 type="button"
                 disabled={isProcessingExport}
                 onClick={() => {
-                  const shouldReturnToEntry = pendingIncomplete.length > 0 && Boolean(onGoToEntry);
+                  const shouldReturnToEntry = hasPendingRolls && Boolean(onGoToEntry);
                   closeActionPrompt();
                   if (shouldReturnToEntry && onGoToEntry) {
                     onGoToEntry();
@@ -1701,7 +1733,11 @@ export default function ResultsView({
                 }}
                 className="min-h-[40px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 hover:bg-slate-200/80 dark:bg-slate-700 dark:hover:bg-slate-600 transition-colors cursor-pointer disabled:opacity-50"
               >
-                {hasExportWarning ? 'এন্ট্রিতে ফিরে যাই' : 'না, বাতিল করুন'}
+                {hasPendingRolls
+                  ? 'এন্ট্রিতে ফিরে যাই'
+                  : hasMissingTopNames
+                  ? 'নাম লিখতে ফিরে যাই'
+                  : 'না, বাতিল করুন'}
               </button>
               <button
                 type="button"

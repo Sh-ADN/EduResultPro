@@ -238,10 +238,46 @@ function hasAnyStudentData(
 }
 
 /**
+ * Returns sections that have NO student data at all (no marks, failed count, GPA, exempt, or বাদ).
+ */
+export function getEmptySections(
+  students: Student[],
+  options?: { targetSection?: string }
+): ('A' | 'B')[] {
+  const targetSection = options?.targetSection;
+  const sectionsToCheck: ('A' | 'B')[] =
+    targetSection === 'A'
+      ? ['A']
+      : targetSection === 'B'
+      ? ['B']
+      : ['A', 'B'];
+
+  const empty: ('A' | 'B')[] = [];
+  for (const sec of sectionsToCheck) {
+    const hasData = students.some((s) => s.section === sec && hasAnyStudentData(s));
+    if (!hasData) {
+      empty.push(sec);
+    }
+  }
+  return empty;
+}
+
+/**
+ * Formats one-line notices for unused sections (e.g. "খ শাখায় এখনো কোনো এন্ট্রি নেই").
+ */
+export function formatEmptySectionsNotice(emptySections: ('A' | 'B')[]): string {
+  return emptySections
+    .map((sec) => `${getBengaliSection(sec)} শাখায় এখনো কোনো এন্ট্রি নেই`)
+    .join('। ');
+}
+
+/**
  * Returns incomplete/pending students (sorted by roll, then section ক first).
- * For each checked section, every roll from 1 up to max(lastRoll, highestRollWithData)
- * that is NOT excluded and is missing total marks, failed-subject count, or
- * (Classes 9-10, failed = 0, not exempt) GPA is pending — INCLUDING completely blank rolls.
+ * - Sections with NO student data at all are skipped (use getEmptySections for their one-line notice).
+ * - If শেষ রোল is configured for a section, checks every roll 1..max(lastRoll, highestRollWithData)
+ *   including completely blank rolls.
+ * - If শেষ রোল is never set (undefined), uses automatic mode (highestRollWithData) for existing rows.
+ * - Excluded (বাদ) students are always skipped.
  */
 export function getPendingRolls(
   students: Student[],
@@ -284,6 +320,9 @@ export function getPendingRolls(
         highestRollWithData = s.roll;
       }
     }
+
+    // A section with no student data at all is never listed roll-by-roll.
+    if (highestRollWithData === 0) continue;
 
     const configuredLastRoll = getConfiguredLastRoll(sec);
     const limit = Math.min(200, Math.max(configuredLastRoll ?? 0, highestRollWithData));

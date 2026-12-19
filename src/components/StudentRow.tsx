@@ -893,24 +893,30 @@ const StudentRow = React.memo(function StudentRow({
 
               {exemptSheetStep === 'action' ? (
                 <div className="space-y-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmActionType('exempt');
-                      setExemptSheetStep('confirm');
-                    }}
-                    className={clsx(
-                      'w-full min-h-[44px] py-3 px-4 rounded-xl text-sm sm:text-base font-black border-2 flex items-center justify-center gap-2 transition-colors cursor-pointer',
-                      isExemptSaved
-                        ? 'bg-rose-50 hover:bg-rose-100 text-rose-900 border-rose-400 dark:bg-rose-950/60 dark:hover:bg-rose-950 dark:text-rose-100 dark:border-rose-700'
-                        : 'bg-teal-600 hover:bg-teal-700 text-white border-teal-700'
-                    )}
-                  >
-                    <ShieldCheck size={18} className="shrink-0" />
-                    <span>
-                      {isExemptSaved ? 'বিশেষ ছাড় বাতিল করুন' : 'বিশেষ ছাড় দিন'}
-                    </span>
-                  </button>
+                  {isExcludedSaved ? (
+                    <p className="w-full py-2.5 px-3.5 rounded-xl text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-center">
+                      আগে বাদ বাতিল করুন
+                    </p>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmActionType('exempt');
+                        setExemptSheetStep('confirm');
+                      }}
+                      className={clsx(
+                        'w-full min-h-[44px] py-3 px-4 rounded-xl text-sm sm:text-base font-black border-2 flex items-center justify-center gap-2 transition-colors cursor-pointer',
+                        isExemptSaved
+                          ? 'bg-rose-50 hover:bg-rose-100 text-rose-900 border-rose-400 dark:bg-rose-950/60 dark:hover:bg-rose-950 dark:text-rose-100 dark:border-rose-700'
+                          : 'bg-teal-600 hover:bg-teal-700 text-white border-teal-700'
+                      )}
+                    >
+                      <ShieldCheck size={18} className="shrink-0" />
+                      <span>
+                        {isExemptSaved ? 'বিশেষ ছাড় বাতিল করুন' : 'বিশেষ ছাড় দিন'}
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
